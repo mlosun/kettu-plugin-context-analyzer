@@ -1,0 +1,28 @@
+{
+  "language": "en",
+  "name": "Context Analyzer",
+  "description": "A context bill showing where a session's context goes.",
+  "tags": [
+    "context",
+    "context-window",
+    "tokens",
+    "usage",
+    "analysis"
+  ],
+  "examples": {
+    "en": [
+      "What is using up my context in this session?",
+      "Show me the biggest tool outputs."
+    ],
+    "zh-CN": [
+      "看看这个会话的上下文都花在哪了。",
+      "哪个工具输出最占上下文？"
+    ]
+  },
+  "locales": {
+    "zh-CN": {
+      "name": "上下文分析器",
+      "description": "给会话做一份上下文账单：看每轮上下文花在哪。"
+    }
+  }
+}

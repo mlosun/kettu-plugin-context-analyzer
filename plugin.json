@@ -1,0 +1,78 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "context-analyzer",
+  "displayName": "上下文分析器",
+  "version": "0.1.0",
+  "description": "非官方插件：给会话做一份上下文账单，看每轮上下文花在哪。",
+  "license": "MIT",
+  "author": {
+    "name": "mlosun",
+    "url": "https://github.com/mlosun"
+  },
+  "homepage": "https://github.com/mlosun/kettu-plugin-context-analyzer",
+  "repository": "https://github.com/mlosun/kettu-plugin-context-analyzer",
+  "keywords": [
+    "kettu",
+    "context",
+    "context-window",
+    "tokens",
+    "usage",
+    "上下文"
+  ],
+  "extensions": {
+    "sh.kettu": {
+      "format": 1,
+      "category": "devtools",
+      "kettu": ">=0.1.109",
+      "title": {
+        "zh-CN": "上下文分析器",
+        "en": "Context Analyzer"
+      },
+      "description": {
+        "zh-CN": "非官方插件：给会话做一份上下文账单，看每轮上下文花在哪。",
+        "en": "Unofficial plugin: a context bill for a session's context."
+      },
+      "script": "./sh.kettu/main.js",
+      "api": 1,
+      "permissions": [
+        "sessions.summary",
+        "sessions.content",
+        "usage.read",
+        "files.read",
+        "files.anywhere",
+        "projects.paths"
+      ],
+      "events": [
+        "session.turnEnded"
+      ],
+      "views": [
+        {
+          "id": "bill",
+          "kind": "page",
+          "title": {
+            "zh-CN": "上下文分析器",
+            "en": "Context Analyzer"
+          },
+          "description": {
+            "zh-CN": "当前会话的上下文账单：顶部数字、四段构成、固定开销明细、工具排行与增长曲线",
+            "en": "This session's context bill: headline numbers, four-part composition, fixed-overhead details, tool ranking and growth"
+          },
+          "icon": "chart",
+          "pane": true
+        }
+      ]
+    }
+  },
+  "locales": {
+    "zh-CN": {
+      "title": "上下文分析器",
+      "description": "非官方插件：给会话做一份上下文账单，看每轮上下文花在哪。",
+      "about": "在会话侧边栏查看当前会话的上下文账单：本轮上下文总量与占模型窗口百分比、固定开销明细（系统提示词与内置工具、技能简介、记忆注入、AGENTS.md 等）、四段构成、工具输出排行、最大单次输出与上下文增长曲线。只读，不联网；数据来自 Kettu 每轮用量事件与会话记录估算。"
+    },
+    "en": {
+      "title": "Context Analyzer",
+      "description": "Unofficial plugin: a context bill for a session's context.",
+      "about": "A context bill in the session side panel: this turn's context size and share of the model window, fixed overhead breakdown, four-part composition, tool-output ranking, largest single outputs and context growth. Read-only, no network."
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "kettu-plugin-context-analyzer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Kettu 插件：上下文分析器——按会话显示上下文账单、固定开销明细、工具输出排行与增长曲线",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "npx --yes --package typescript tsc --noEmit",
+    "test": "node --test test/"
+  }
+}

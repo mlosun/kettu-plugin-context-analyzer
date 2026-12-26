@@ -1,0 +1,223 @@
+# 上下文分析器插件 · 设计
+
+## 为什么
+
+和 AI 聊得越多，越难说清「这一轮到底往模型里发了多少东西、都来自哪」。除了对话本身，系统提示词、工具定义、
+技能简介、记忆注入、AGENTS.md 每轮都会带上，工具输出还常常是最肥的一块。这个插件在 Kettu 里给当前会话做一份
+**上下文账单**：先看数字，再看着调整自己的配置（技能、MCP、AGENTS.md、记忆注入）。
+
+它只做观测，不是代理、不改配置、不提示词注入。方案讨论时定下的边界是：只做「上下文账单」（原方案一），把原方案二里
+「每轮固定开销明细」并入作为固定开销卡片的展开内容；不做调整前后对比、不做省 token 估算；固定开销先只适配 pi，
+其他 harness 以后逐个加适配器。
+
+## 界面
+
+一个视图：`bill`（`kind: page`，`pane: true`），会话侧边栏窄面板，标题沿用插件名「上下文分析器」。
+`0.2.0` 计划再加一个 `page: true` 的完整页面视图，复用同一份 `billData()`。
+
+页面从上到下：
+
+1. 标题 `上下文账单` + 说明（当前范围、第几轮、agent、模型、窗口大小）
+2. 范围按钮：`最新一次` / `按轮次` / `整个会话`（当前那个 `primary`）
+3. 状态提示（`notice`）：非 pi 会话、会话记录被截断、还没有真实用量记录、固定开销反推偏低等
+4. 顶部四个数字（`stats`）：上下文总量、占模型窗口 %、固定开销、工具输出占比
+5. `此刻上下文里有什么`：四段 `progress` 构成条（固定开销 / 历史对话 / 工具输出 / 本轮消息）+ 构成明细表
+6. `固定开销明细`（`disclosure`，默认收起，点开看）：来源逐项表 + 说明文字
+7. `工具输出排行`（整个会话）：按工具归类，调用次数、输出字符、约 token、占比
+8. `最大的单次输出 Top 6`（整个会话）
+9. `上下文随请求增长`（整个会话）：`chart` line，x 为轮次，y 为该轮 `peakContextTokens`；有模型窗口时加一条窗口线；
+   有回落时把回落轮次的峰值点画成「疑似压缩」系列
+10. `按轮次`（整个会话）：轮次、请求数、峰值（附起点 ≈ 上一轮峰）、该轮新增工具输出、最大来源；点一行看该轮
+11. `自动发现`（整个会话）：最大工具来源、固定开销占首轮比例、疑似压缩次数、bash 占比 ≥ 50% 时的提示
+12. 换算口径脚注
+
+### 范围切换
+
+范围存在插件自己的 `storage`：`ui:<sessionId>` = `{ mode: 'latest' | 'turn' | 'all', turn: number | null }`。
+按钮与表格行动作走 `view.action`（`range-latest` / `range-turn` / `range-all` / `pick-turn`），写 storage 后返回 `undefined`，
+Kettu 会自动重读 `view.data`；不换视图、不导航。
+
+- 默认 `最新一次`：取最近一个有用量记录的轮次；没有用量记录就取最新一轮。
+- `按轮次`：取 `turn` 指定轮次（点按轮次表某行设置）；没指定时同「最新一次」。
+- `整个会话`：取所有有用量记录的轮次里峰值最高的那一轮来做顶部数字与构成；曲线/排行/表格始终是整个会话。
+
+受范围影响的只有顶部数字与四段构成；固定开销标「每轮一样 · 不随范围变」，其余模块标「整个会话 · 不随范围变」。
+
+## 数据与接口
+
+权限：`sessions.summary`、`sessions.content`、`usage.read`、`files.read`、`files.anywhere`、`projects.paths`；
+事件：`session.turnEnded`。无设置项、无网络请求。
+
+### 真实值：每轮结束事件 → 插件 storage
+
+`session.turnEnded` 带 `session`、`outcome`、`durationMs` 与（有 `usage.read` 时）`TurnUsageSummary`。
+插件把它写进 `storage` 的 `usage:<sessionId>`：
+
+```json
+{
+  "v": 1,
+  "turns": [
+    {
+      "n": 12, "at": 1798000000000, "model": "deepseek-v4.1-flash",
+      "outcome": "completed", "durationMs": 12000,
+      "requestCount": 3, "peakContextTokens": 78123,
+      "inputTokens": 5000, "outputTokens": 1200, "reasoningTokens": 300,
+      "cacheReadTokens": 60000, "cacheWriteTokens": 0, "estUsd": 0.02
+    }
+  ]
+}
+```
+
+- `n` 用 `sessions.read({ id, limit: 1 })` 的最新轮次号（失败时退回本地最后一条 + 1），按 `n` 去重覆盖。
+- 每个会话保留最近 300 轮（`USAGE_KEEP_TURNS`），存储值控制在 1MB 上限内。
+- 写完调用 `views.refresh({ view: 'bill' })`，面板开着时自动刷新。
+- `peakContextTokens` 的官方解释：该轮 `requestCount` 次请求里最大的输入 token（缓存输入也算），也就是这一轮峰值上下文。
+
+**边界**：Kettu 插件 API 没有查询历史每轮用量的接口（`usage.buckets.list` 只按 15 分钟/模型/项目聚合，对不到会话和轮次）。
+所以只能记录插件装好之后结束的轮次；老会话没有真实数字，页面会明确提示并改用估算。
+
+### 估算：文本与工具输出
+
+| 对象 | 口径 |
+| --- | --- |
+| 中文 / 全角字符（CJK 字与标点） | 1 字 ≈ **0.65 token**（约 1.54 字 ≈ 1 token） |
+| 英文 / 数字 / 符号 | **3.8 字符 ≈ 1 token** |
+| 混合文本 | 分别在 `estimateTokens()` 里计数后相加，向上取整 |
+| 工具输出 | Kettu 只给 `outputChars`，统一 **3.8 字符 ≈ 1 token** |
+| 消息 | `sessions.read` 的 `user` / `assistant` 文本走 `estimateTokens()` |
+
+**换算口径三处保持一致**：`sh.kettu/main.js` 顶部常量 `ZH_TOKENS_PER_CHAR = 0.65`、`EN_CHARS_PER_TOKEN = 3.8`、
+`TOOL_CHARS_PER_TOKEN = 3.8`；本文件这一节；页面脚注。
+
+估算误差标注为「约 ±10%」。工具输出因为拿不到全文（只保留字符数，`sessions.read` 时 `toolOutput: 1`），无法按中英文分别算。
+
+### 读取会话轮次
+
+`readSessionTurns(sessionId)`：
+
+- `sessions.read({ id, limit: 20, tools: true, toolOutput: 1 })`，用 `before: moreBefore` 往前翻，最多 20 页
+  （`MAX_TURN_PAGES`），约 400 轮；更多时标 `truncated`，页面提示「只读了最近约 N 轮」并提醒固定开销反推可能偏高。
+- 按轮次号去重、升序。工具调用保留 `title`、`kind`、`status`、`outputChars`。
+
+### 模型窗口
+
+Kettu 插件 API 没有窗口大小字段（只有插件自己注册模型提供方时能报 `contextWindow`）。pi 适配器直接读 pi 的模型目录：
+
+- 文件：`~/.pi/agent/models-store.json`（pi 自己维护的模型目录，里面每个模型有 `contextWindow`；本机当前
+  `opencode-go/deepseek-v4.1-flash` = 1,000,000）。
+- 形状兼容 `{ providers: {...} }` 和直接 `{ <provider>: { models: [...] } }`，`models` 可为数组或对象，窗口取
+  `contextWindow` 或 `limit.context`。
+- 模型 id 用 `session.model`（如 `opencode-go/deepseek-v4.1-flash`），找不到再用最近一条用量记录的 `model`；
+  同时用完整值和去掉 provider 前缀后的短值匹配。
+- 内存缓存 5 分钟（`GLOBAL_CACHE_TTL`），文件缺失或模型不在目录里返回 `null`：百分比显示 `—`，并注明「未找到模型窗口」。
+- 不维护手工表，不设设置项。
+
+### 固定开销：实测反推 + 配置扫描分项
+
+**合计（实测校准）** `measureFixed(turns, usage)`：
+
+1. 取「最早一个 `requestCount === 1` 的轮次」——单请求轮次没有工具循环，请求输入 ≈ 固定开销 + 之前历史 + 本轮用户消息。
+   `固定开销 = peakContextTokens − estimateHistoryBefore(该轮) − estimateTokens(该轮 user)`。
+2. 没有单请求轮次就取最早一轮，同时减去该轮全部内容（user + assistant + 工具输出），标 `clean: false`（近似）。
+3. 结果为负时夹到 0 并提示（可能是历史估算偏高或该轮被压缩过）。
+4. 仅当该轮的内容能在已读轮次里找到时才用；否则跳过该候选。
+5. 卸装前老会话没有用量记录 → `fixedMeasured = null`。
+
+**逐项（配置扫描估算，pi 适配器）**：
+
+| 项 | 估算方式 | 位置 |
+| --- | --- | --- |
+| 系统提示词 + 内置工具定义 | **残差** = 实测合计 − 其余分项（没有实测时显示 `—`）；含未扫描到的工具 schema、Kettu MCP 工具定义与其他注入 | pi 内置 |
+| MCP 工具定义 | 读 `~/.pi/agent/mcp.json` 与项目 `.pi/mcp.json` 的 `mcpServers`；没有配置记 0；有服务时无法读 schema，记 `—` 并计入残差 | `mcp.json` |
+| 技能简介 | 扫描技能目录的 `SKILL.md` frontmatter，按名字去重（先到先得）、跳过 `disable-model-invocation: true`，按 pi 的 `<skill><name/><description/><location/></skill>` 模板合并估算 token | `~/.pi/agent/skills` 等 |
+| 记忆注入 | 读 `~/.pi/agent/hermes-memory-config.json`：`policy-only` 记 0（策略块并入残差）；`legacy-inject` 按 `MEMORY.md` + `USER.md` 全文估算 | `pi-hermes-memory/` |
+| 全局 AGENTS.md | 在 `~/.pi/agent` 下按 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` 取第一个存在的文件，全文估算 | `~/.pi/agent/` |
+| 项目 AGENTS.md | 从项目路径往上最多 10 级，每个目录按同样顺序取第一个存在的文件，全部相加 | 项目目录及上级 |
+
+技能目录来源：`~/.pi/agent/skills`、`~/.agents/skills`、`~/.skills-manager/skills`（本机前两者是指向它的软链接，
+文件接口不跟软链接时的兜底；按名字去重）、`~/.pi/agent/pi-hermes-memory/skills`、`settings.json` 里 `packages`
+声明的 npm 包的 `skills/`、项目 `.pi/skills` 与 `.agents/skills`。每个目录只列一级（不递归：技能树有几千个附带文件），
+按 `<技能名>/SKILL.md` 读前 8KB；每目录最多 300 个技能，每个技能按 `<skill><name/><description/><location/></skill>` 模板合并估算。
+
+固定开销扫描结果在内存里缓存 5 分钟（`FIXED_CACHE_TTL`，按项目路径 + projectKey）；技能与模型目录另外用 5 分钟全局缓存。
+
+### 四段构成（总量实测，分项估算并校准）
+
+原始估算：`固定开销`（实测值或扫描和）、`历史对话`（之前所有轮次的 user + assistant + 工具输出）、
+`工具输出`（焦点轮次的 `outputChars / 3.8`）、`本轮消息`（焦点轮次 `user`）。
+
+- 有真实总量时：`固定开销` 保持不变；其余三项按比例放大/缩小，使四项之和 = `peakContextTokens`。
+  如果固定开销本身就 ≥ 总量（估算偏差），四项全部按比例缩到总量。
+- 没有真实总量时：四项直接相加作为估算总量；占模型窗口的百分比前加 `≈`。
+
+### 工具排行与最大单次输出
+
+- 遍历所有已读轮次的 `tools`，跳过 `pending` / `in_progress`。
+- 归类 `toolLabelOf(tool)`：`execute` → `bash（执行命令）`；`read` → `read（读文件）`；`edit` → `edit / write（改文件）`；
+  `search` → `grep / find / ls（检索）`；其余 `other` 若标题就是工具名（`/^[A-Za-z][\w.-]*$/`）直接用；
+  `MCP ... server / tool` 形式还原为 `mcp__server__tool`；`Subagent...` / `Wait for...` 合并为 `subagent`；其他归「其他工具」。
+- 每类累计调用次数、`outputChars` 之和、`ceil(chars / 3.8)`、占全部工具输出比例、最大的一次标题作为例子。
+  最多列 8 类，其余合并成「其余 N 类」。
+- 最大单次输出：把每个调用按字符数降序取前 6，显示工具、轮次、命令/文件/内容（截 64 字）、约 token。
+
+### 曲线、回落与自动发现
+
+- 曲线点 = 每个有用量记录的轮次，x 标签「第N轮」，y = `peakContextTokens`；窗口已知时加一条恒为窗口大小的线。
+- 回落：相邻两个有峰值记录的轮次，后一轮峰值比前一轮下降超过 15% 且下降量超过 5,000 token → 记一次「疑似压缩」。
+  曲线里加一个只在回落轮次有值的系列；自动发现里列轮次。
+- 自动发现（最多 5 条）：
+  1. 工具输出最大来源（累计 token、占全部工具输出比例、调用次数）
+  2. 固定开销占最早有峰值那一轮的上下文比例
+  3. 检测到的回落次数与轮次（没有就写未检测到）
+  4. 最大来源是 bash 且占工具输出 ≥ 50% 时，提示可以把大命令输出先过滤
+- 按轮次表新到旧、最多 200 行；`峰值` 格下的小字「起点约 X」取上一个有用量记录轮次的峰值；焦点行带 `info` 色标。
+
+### 错误与空状态
+
+| 情况 | 显示 |
+| --- | --- |
+| 不在会话侧边栏打开（无 `context.session`） | 空状态「在会话侧边栏里打开」 |
+| `sessions.read` 失败 | 提示「读不到会话记录」+ 错误文本（截 300 字）+ 底部「重试」按钮（`view.action: retry`） |
+| 会话还没有任何轮次 | 空状态「这个会话还没有对话」 |
+| 没有任何用量记录 | `notice` 黄色「还没有真实用量记录」；总量标估算、窗口百分比带 `≈`、曲线换文字、固定开销系统项显示 `—` |
+| 非 pi 会话 | `notice` 蓝色「只适配了 pi 会话」，不做固定开销扫描与模型窗口查询 |
+| 指定轮次不存在 | `notice` 黄色「找不到第 N 轮」，退回最新一轮 |
+| 固定开销反推出负数 | `notice` 黄色「固定开销反推偏低」，按 0 处理 |
+| 会话轮次超过读取上限 | `notice` 蓝色「会话记录很长」 |
+| 读取正常 | 不显示 `notice` |
+
+## 平台约束（这些选择背后的原因）
+
+- 脚本沙盒里只有全局 `kettu`：不能直接跑命令、读环境变量；读文件只能走 `files.read` / `files.list`，
+  绝对路径需要 `files.anywhere`，所以权限里直接申请它（用户拍板不设「手动选目录」设置）。
+- 单次调用/回调有超时，`view.data` 约 30 秒：文件读取与技能扫描全部做 5 分钟内存缓存；轮次最多翻 20 页。
+- 插件动作只能返回提示、报错或打开自己的视图；范围切换用 `storage` 状态 + `views.refresh` 实现，不导航。
+- Kettu 插件 API 不暴露发给模型的完整 prompt 与工具 schema；固定开销只能配置扫描 + 实测残差。
+- 会话事件里只给工具调用的 `kind` 与 `title`；没有原始工具名字段。
+- 页面使用 Kettu 自带的 `page` 块（`stats` / `progress` / `table` / `list` / `disclosure` / `chart`），
+  窄面板下由 Kettu 自己做响应式，不写自定义 HTML。
+
+## 实现
+
+- `plugin.json`：权限 `sessions.summary`、`sessions.content`、`usage.read`、`files.read`、`files.anywhere`、
+  `projects.paths`；事件 `session.turnEnded`；一个 `page` 视图 `bill`（`pane: true`）；无设置项；最低 Kettu `>=0.1.109`。
+- `sh.kettu/main.js`：上半纯函数（换算、模型目录、frontmatter、固定开销反推、回落检测、工具归类与聚合）；
+  下半文件读取、固定开销扫描、会话读取、事件记录与 `view.data` / `view.action` 接线。
+- `test/main.test.mjs`：假 `kettu` 直接 `require` 脚本；25 条测试覆盖纯函数、事件写入、视图数据、范围切换、
+  空状态与错误、技能扫描、窗口缺失、回落、截断等。
+- `.kettu/listing.json`：Marketplace 发布用的英文兜底名称/简介、中文 locale、标签与示例；`CHANGELOG.md`：发布说明；`AGENTS.md`：本仓库约定。
+- `assets/icon.png`：1024×1024 自绘图标（深色底 + 账单卡片 + 四段构成条 + 环形占比）。
+- `index.d.ts`：拷自 Kettu `packages/plugin-api`（MIT，取自本机 Kettu 0.1.109 对应的类型），Kettu 更新后换一份即可。
+- `manifest.check.ts`：用 `PluginManifest` 类型检查 `plugin.json` 的结构。
+
+## 已知限制
+
+1. 每轮用量只在插件运行时收到事件后记录；之前的老会话与插件关掉期间的轮次没有真实数字。
+2. 固定开销逐项是扫描估算，合计用单轮反推；扫描项与实际注入格式可能有百分之几到十几的偏差。
+   系统提示词一项是残差，不能拆出里边的工具 schema 与 Kettu MCP 定义。
+3. 工具原始名称不总能拿到：按类别或标题还原，个别标题（带参数的子代理等）归到「subagent」或「其他工具」。
+4. 只适配 pi（模型窗口来自 pi 目录，固定开销只看 pi 配置）；其他 harness 以后加适配器。
+5. 每个会话只保留最近 300 轮用量记录；单次最多读 20 页（约 400 轮）；按轮次表最多 200 行。
+6. 压缩只能从相邻轮次峰值回落推断，15% / 5,000 token 的阈值是经验值。
+7. 模型窗口依赖 pi 的 `models-store.json` 格式；pi 改格式或模型不在目录里时百分比显示 `—`。
+8. 范围切换状态存在插件 `storage`，同一会话下次打开会保留上次选的范围。
