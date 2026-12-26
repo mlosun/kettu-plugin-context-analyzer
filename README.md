@@ -27,16 +27,22 @@ Kettu 插件：**上下文分析器（Context Analyzer）**。在会话侧边栏
 | `files.read` + `files.anywhere` | 读下面这些配置与技能文件（只读） |
 | `projects.paths` | 当前项目的真实文件夹路径，用来找项目 `AGENTS.md`、`.pi/mcp.json` 与项目技能 |
 
-读到的文件（都是找「每轮固定带上的东西」）：
+读到的文件（都是找「每轮固定带上的东西」或模型窗口）：
 
-- `~/.pi/agent/models-store.json`：只取所用模型的 `contextWindow`（窗口大小）
-- `~/.pi/agent/settings.json`：只取 `packages` 列表，用来找扩展包自带的技能目录
-- 技能目录：`~/.pi/agent/skills`、`~/.agents/skills`、`~/.skills-manager/skills`、`~/.pi/agent/pi-hermes-memory/skills`、`settings.json` 里 npm 包自带的 `skills/`、项目 `.pi/skills` 与 `.agents/skills`；只读 `SKILL.md` 的前 8KB（`name`、`description`、`disable-model-invocation`）
+- pi-ai 内置模型数据：`~/.pi/agent/install/current-version`（当前 pi 版本号）与
+  `~/.pi/agent/install/releases/<版本>/node_modules/@earendil-works/pi-ai/dist/providers/data/<provider>.json`：只取所用模型的 `contextWindow`（窗口大小）
+- `~/.pi/agent/npm/package.json`：只取 `dependencies` 名单，用来找扩展包自带的技能目录
+- 技能目录：`~/.pi/agent/skills`、`~/.agents/skills`、`~/.skills-manager/skills`、`~/.pi/agent/pi-hermes-memory/skills`、npm 包自带的 `skills/`、项目 `.pi/skills` 与 `.agents/skills`；只读 `SKILL.md` 的前 8KB（`name`、`description`、`disable-model-invocation`）
 - `~/.pi/agent/hermes-memory-config.json`：判断记忆注入模式；只有 `memoryMode` 是 `legacy-inject` 时才读 `pi-hermes-memory/MEMORY.md` 与 `USER.md`
-- `~/.pi/agent/mcp.json` 与项目 `.pi/mcp.json`：只看有没有 MCP 服务（不读环境变量与 token 值进界面）
-- `~/.pi/agent/AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` 及项目目录往上各级同名文件（每个目录取找到的第一个）
+- 项目 `.pi/mcp.json`：只看有没有 MCP 服务（不读环境变量与 token 值进界面）
+- `~/.pi/agent/AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` 及项目目录往上各级同名文件（每个目录取找到的第一个；scratch 会话不扫项目）
+- `~/.pi/agent/AGENTS.md` 等文件先 `files.stat` 查存在再读，不存在不产生读取错误
 
 **不读**：`auth.json` 等密钥文件、Kettu 自己的数据、其他会话内容、项目源码。
+
+**Kettu 不开放给插件读的**（`files.anywhere` 也读不到）：`~/.pi/agent/models-store.json`、`~/.pi/agent/settings.json`、
+`~/.pi/agent/mcp.json` 这类 settings 文件名，以及 Kettu 自己的数据目录（scratch 会话的项目目录）。插件不会去读它们；
+所以全局 MCP 配置看不到（MCP 工具定义计入残差），自定义模型若不在 pi-ai 内置模型数据里则窗口显示 `—`。
 
 ## 放在哪 / 从哪进
 
@@ -71,7 +77,9 @@ Kettu 插件：**上下文分析器（Context Analyzer）**。在会话侧边栏
 - **固定开销**：每轮都会带上的东西（系统提示词、工具定义、技能简介、记忆注入、AGENTS.md 等）。
   - 合计用实测反推：取插件装好后最早一个 `requestCount === 1` 的轮次，固定开销 ≈ 该轮 `peakContextTokens` − 之前历史对话估算 − 本轮用户消息估算；没有这种轮次就取最早一轮，同时减去该轮全部内容（近似）。
   - 逐项来自配置扫描估算（见上面「它读什么」）。第一项「系统提示词 + 内置工具定义」是残差 = 实测合计 − 其余分项，里面还包含未扫描到的工具 schema、Kettu 自带 MCP 工具定义与其他注入。
-- **模型窗口**：Kettu 插件 API 不提供窗口大小。pi 适配器直接读 pi 自己的模型目录 `~/.pi/agent/models-store.json` 里每个模型的 `contextWindow`，按模型 id 匹配（自动去掉 `opencode-go/` 这类 provider 前缀）。读不到就不显示百分比并注明「未找到模型窗口」，**不需要手工维护表**。
+- **模型窗口**：Kettu 插件 API 不提供窗口大小；`~/.pi/agent/models-store.json` 又被 Kettu 的受保护路径挡住，插件读不到。
+  pi 适配器改为读 pi 安装目录里 **pi-ai 自带的模型数据**（`.../pi-ai/dist/providers/data/<provider>.json`，模型对象带 `contextWindow`），用 `session.model` 的 provider 前缀选文件（`opencode-go/deepseek-v4.1-flash` → `opencode-go.json`），没有前缀就逐个文件找；
+  仍读不到就不显示百分比并注明「未找到模型窗口」，**不需要手工维护表**。
 - **疑似压缩**：相邻两轮峰值下降超过 15% 且超过 5,000 token 记为一次回落（Kettu 插件 API 没有压缩事件，只能从峰值推断）。
 - **工具归类**：Kettu 只给类别（`execute`/`read`/`edit`/`search`/…）和标题（命令或文件）；`execute` 归为「bash（执行命令）」，`read` 归为「read（读文件）」，其余 `other` 类标题若就是工具名（如 `get_search_content`、`fetch_content`、`mcp__kettu__set_plan`）则按工具名归类。未完成（`pending` / `in_progress`）的调用不计入。
 
@@ -83,12 +91,14 @@ Kettu 插件：**上下文分析器（Context Analyzer）**。在会话侧边栏
 - **只写了 pi 适配器**：非 pi 会话目前只显示用量与工具统计，并明确提示只适配 pi；其他 harness 以后逐个加适配器。
 - **读取上限**：每页最多 20 轮、最多 20 页（约 400 轮）；按轮次表只列最近 200 轮；工具输出只取字符数，不读全文。
 - **AGENTS.md 与技能是扫描估算**：模型实际收到的格式由 pi 决定，本插件按 pi 的固定模板近似，可能与真实字符数有百分之几到十几的偏差。
+- **全局 MCP 配置读不到**：`~/.pi/agent/mcp.json` 在 Kettu 受保护路径里，MCP 工具定义计入系统提示词残差；项目 `.pi/mcp.json` 只统计服务个数。
+- **自定义模型窗口可能查不到**：窗口来自 pi-ai 内置模型数据；只有你在 `models.json` / `models-store.json` 里自定义的模型（插件读不到）会显示「未找到模型窗口」。
 
 ## 开发
 
 ```bash
 npm run typecheck   # npx 拉 typescript 跑 tsc --noEmit：查 sh.kettu/main.js 与 plugin.json
-npm test            # node --test test/：假 kettu 驱动 main.js，25 条
+npm test            # node --test test/：假 kettu 驱动 main.js，27 条
 ```
 
 **插件目录里别装 `node_modules`**：Kettu 装「从文件夹」的插件会遍历整个目录，遇到任何符号链接就拒装

@@ -29,13 +29,18 @@ npm run typecheck
   窗口百分比带 `≈`，不能把估算写成实测。
 - 每轮用量只在 `session.turnEnded` 里来（`usage.read` + `sessions.summary`）；没有历史查询接口。插件按 `usage:<sessionId>`
   写自己的 `storage`，每个会话最多保留 300 轮，写完 `views.refresh({ view: 'bill' })`。
-- 模型窗口不维护手工表：pi 适配器读 `~/.pi/agent/models-store.json` 的 `contextWindow`，按模型 id 匹配（兼容 provider 前缀）；
-  读不到显示 `—`，不猜。
+- 模型窗口不维护手工表：`~/.pi/agent/models-store.json` 被 Kettu 受保护路径挡住读不到；pi 适配器改读 pi-ai 内置模型数据
+  `~/.pi/agent/install/releases/<current-version>/node_modules/@earendil-works/pi-ai/dist/providers/data/<provider>.json`
+  的 `contextWindow`，按 provider 前缀选文件，按模型 id 匹配；读不到显示 `—`，不猜。
+- Kettu 不开放读的文件不要尝试：`~/.pi/agent/models-store.json`、`settings.json`、`mcp.json` 这类 settings 文件名和 Kettu 自己的数据目录。
+  可选文件先 `files.stat` 再用 `files.read`，避免缺失文件在 Kettu 日志里刷错误；scratch 会话（`projectKey` 为空）不扫项目与上级目录。
 - 固定开销必须「合计实测反推 + 逐项扫描估算」：优先取最早一个 `requestCount === 1` 的轮次反推；没有就取最早一轮减全部内容并标近似；
   系统提示词一项永远是残差（实测合计 − 其余分项）。
 - 固定开销扫描只适配 pi（`agent === 'pi'` 或 `pi~*`），非 pi 会话只给用量与工具统计并提示只适配 pi；不要偷偷扫 pi 配置。
 - 技能扫描按一级目录（`<技能名>/SKILL.md`）读前 8KB 的 frontmatter，跳过 `disable-model-invocation: true`，按名字去重（先到先得）；
-  目录顺序与 pi 尽量一致，`~/.skills-manager/skills` 是软链接读不到时的兜底。不要递归列整个技能树（有几千个附带文件）。
+  目录顺序与 pi 尽量一致：`~/.pi/agent/skills`、`~/.agents/skills`、`~/.skills-manager/skills`（软链接兜底）、
+  `~/.pi/agent/pi-hermes-memory/skills`、`~/.pi/agent/npm/package.json` 的 dependencies 对应包 `skills/`。先按技能文件夹名去重再读，
+  不要递归列整个技能树（有几千个附带文件）。
 - 文件读取只走 `files.read` / `files.list`；`files.anywhere` 只用来读 `~/.pi` 下的配置、模型目录与技能文件，以及项目上级目录的
   `AGENTS.md`。不要读 `auth.json` 等密钥文件，不要把文件内容整段带进页面（只留估算数字、路径与截断说明）。
 - 范围切换状态存 `storage` 的 `ui:<sessionId>`（`latest` / `turn` / `all`），按钮与轮次表行动作写状态后返回 `undefined` 自动重画；

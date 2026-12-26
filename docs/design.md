@@ -101,16 +101,20 @@ Kettu 会自动重读 `view.data`；不换视图、不导航。
 
 ### 模型窗口
 
-Kettu 插件 API 没有窗口大小字段（只有插件自己注册模型提供方时能报 `contextWindow`）。pi 适配器直接读 pi 的模型目录：
+Kettu 插件 API 没有窗口大小字段（只有插件自己注册模型提供方时能报 `contextWindow`）。`~/.pi/agent/models-store.json`
+又被 Kettu 的受保护路径挡住（settings 文件名，`files.anywhere` 也读不到），pi 适配器改读 pi-ai 内置模型数据：
 
-- 文件：`~/.pi/agent/models-store.json`（pi 自己维护的模型目录，里面每个模型有 `contextWindow`；本机当前
-  `opencode-go/deepseek-v4.1-flash` = 1,000,000）。
-- 形状兼容 `{ providers: {...} }` 和直接 `{ <provider>: { models: [...] } }`，`models` 可为数组或对象，窗口取
-  `contextWindow` 或 `limit.context`。
-- 模型 id 用 `session.model`（如 `opencode-go/deepseek-v4.1-flash`），找不到再用最近一条用量记录的 `model`；
-  同时用完整值和去掉 provider 前缀后的短值匹配。
-- 内存缓存 5 分钟（`GLOBAL_CACHE_TTL`），文件缺失或模型不在目录里返回 `null`：百分比显示 `—`，并注明「未找到模型窗口」。
-- 不维护手工表，不设设置项。
+- 先读 `~/.pi/agent/install/current-version`（读不到就列 `~/.pi/agent/install/releases` 取最新版本目录），再列
+  `~/.pi/agent/install/releases/<版本>/node_modules/@earendil-works/pi-ai/dist/providers/data/*.json`。
+- 每个 provider JSON 形状是 `{ <api>: { "chat:<id>": { id, contextWindow, ... } } }`（也兼容 `{ providers: {...} }` 与
+  `models` 数组/对象）；递归找 `id` 匹配的模型对象，取 `contextWindow`（或 `limit.context`）。本机
+  `opencode-go/deepseek-v4.1-flash` 在 `opencode-go.json` 里是 1,000,000。
+- 模型 id 优先用 `session.model`（如 `opencode-go/deepseek-v4.1-flash`）的 provider 前缀选 `<provider>.json`；
+  没有 provider 前缀或该文件没有命中时再逐个试其它 JSON 文件。`session.model` 为空时退回最近一条用量记录的 `model`
+  （不带前缀，走逐个文件）。
+- 读模型数据文件、当前版本号与结果都做内存缓存（5 分钟，`GLOBAL_CACHE_TTL`）；文件缺失或模型不在数据里返回 `null`：
+  百分比显示 `—`，并注明「未找到模型窗口」。
+- 不维护手工表，不设设置项。自定义模型（在 `models.json` / `models-store.json` 里）插件读不到，会显示未找到。
 
 ### 固定开销：实测反推 + 配置扫描分项
 
@@ -128,16 +132,22 @@ Kettu 插件 API 没有窗口大小字段（只有插件自己注册模型提供
 | 项 | 估算方式 | 位置 |
 | --- | --- | --- |
 | 系统提示词 + 内置工具定义 | **残差** = 实测合计 − 其余分项（没有实测时显示 `—`）；含未扫描到的工具 schema、Kettu MCP 工具定义与其他注入 | pi 内置 |
-| MCP 工具定义 | 读 `~/.pi/agent/mcp.json` 与项目 `.pi/mcp.json` 的 `mcpServers`；没有配置记 0；有服务时无法读 schema，记 `—` 并计入残差 | `mcp.json` |
+| MCP 工具定义 | 只读项目 `.pi/mcp.json` 的 `mcpServers` 个数；全局 `~/.pi/agent/mcp.json` 在 Kettu 受保护路径里读不到。无法读工具 schema，记 `—` 并计入残差 | `mcp.json` |
 | 技能简介 | 扫描技能目录的 `SKILL.md` frontmatter，按名字去重（先到先得）、跳过 `disable-model-invocation: true`，按 pi 的 `<skill><name/><description/><location/></skill>` 模板合并估算 token | `~/.pi/agent/skills` 等 |
 | 记忆注入 | 读 `~/.pi/agent/hermes-memory-config.json`：`policy-only` 记 0（策略块并入残差）；`legacy-inject` 按 `MEMORY.md` + `USER.md` 全文估算 | `pi-hermes-memory/` |
 | 全局 AGENTS.md | 在 `~/.pi/agent` 下按 `AGENTS.override.md`、`AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` 取第一个存在的文件，全文估算 | `~/.pi/agent/` |
-| 项目 AGENTS.md | 从项目路径往上最多 10 级，每个目录按同样顺序取第一个存在的文件，全部相加 | 项目目录及上级 |
+| 项目 AGENTS.md | 从项目路径往上走到用户主目录（最多 12 级；`projectKey` 为空的 scratch 会话跳过），每个目录按同样顺序取第一个存在的文件，全部相加 | 项目目录及上级 |
 
 技能目录来源：`~/.pi/agent/skills`、`~/.agents/skills`、`~/.skills-manager/skills`（本机前两者是指向它的软链接，
-文件接口不跟软链接时的兜底；按名字去重）、`~/.pi/agent/pi-hermes-memory/skills`、`settings.json` 里 `packages`
-声明的 npm 包的 `skills/`、项目 `.pi/skills` 与 `.agents/skills`。每个目录只列一级（不递归：技能树有几千个附带文件），
-按 `<技能名>/SKILL.md` 读前 8KB；每目录最多 300 个技能，每个技能按 `<skill><name/><description/><location/></skill>` 模板合并估算。
+文件接口不跟软链接时的兜底）、`~/.pi/agent/pi-hermes-memory/skills`、`~/.pi/agent/npm/package.json` 的 `dependencies`
+里各 npm 包的 `skills/`（不读被保护的 `settings.json`）、项目 `.pi/skills` 与 `.agents/skills`。每个目录只列一级
+（不递归：技能树有几千个附带文件），先按技能文件夹名去重再读；按 `<技能名>/SKILL.md` 读前 8KB，按
+`<skill><name/><description/><location/></skill>` 模板合并估算。所有可选文件先 `files.stat` 查存在再 `files.read`，
+避免缺失文件在 Kettu 日志里刷错误。
+
+Kettu 受保护路径（读不到，插件不尝试）：`~/.pi/agent/` 下文件名属于 settings 的（`models-store.json`、`settings.json`、
+`mcp.json` 等，`models.json` 也在内）；Kettu 自己的数据目录（含 scratch 会话目录，所以 `projectKey` 为空的 scratch 会话不扫项目，
+项目 AGENTS 向上只走到用户主目录为止）。
 
 固定开销扫描结果在内存里缓存 5 分钟（`FIXED_CACHE_TTL`，按项目路径 + projectKey）；技能与模型目录另外用 5 分钟全局缓存。
 
@@ -203,8 +213,8 @@ Kettu 插件 API 没有窗口大小字段（只有插件自己注册模型提供
   `projects.paths`；事件 `session.turnEnded`；一个 `page` 视图 `bill`（`pane: true`）；无设置项；最低 Kettu `>=0.1.109`。
 - `sh.kettu/main.js`：上半纯函数（换算、模型目录、frontmatter、固定开销反推、回落检测、工具归类与聚合）；
   下半文件读取、固定开销扫描、会话读取、事件记录与 `view.data` / `view.action` 接线。
-- `test/main.test.mjs`：假 `kettu` 直接 `require` 脚本；25 条测试覆盖纯函数、事件写入、视图数据、范围切换、
-  空状态与错误、技能扫描、窗口缺失、回落、截断等。
+- `test/main.test.mjs`：假 `kettu` 直接 `require` 脚本；27 条测试覆盖纯函数、事件写入、视图数据、范围切换、
+  空状态与错误、技能扫描、窗口缺失、回落、截断、不读受保护路径等。
 - `.kettu/listing.json`：Marketplace 发布用的英文兜底名称/简介、中文 locale、标签与示例；`CHANGELOG.md`：发布说明；`AGENTS.md`：本仓库约定。
 - `assets/icon.png`：1024×1024 自绘图标（深色底 + 账单卡片 + 四段构成条 + 环形占比）。
 - `index.d.ts`：拷自 Kettu `packages/plugin-api`（MIT，取自本机 Kettu 0.1.109 对应的类型），Kettu 更新后换一份即可。
@@ -219,5 +229,6 @@ Kettu 插件 API 没有窗口大小字段（只有插件自己注册模型提供
 4. 只适配 pi（模型窗口来自 pi 目录，固定开销只看 pi 配置）；其他 harness 以后加适配器。
 5. 每个会话只保留最近 300 轮用量记录；单次最多读 20 页（约 400 轮）；按轮次表最多 200 行。
 6. 压缩只能从相邻轮次峰值回落推断，15% / 5,000 token 的阈值是经验值。
-7. 模型窗口依赖 pi 的 `models-store.json` 格式；pi 改格式或模型不在目录里时百分比显示 `—`。
+7. 模型窗口依赖 pi-ai 内置模型数据（`providers/data/<provider>.json`）；Kettu 挡住 `models-store.json`，所以自定义模型不在内置数据里时百分比显示 `—`；pi 改数据布局时同样退回 `—`。
+8. Kettu 挡住 `~/.pi/agent/mcp.json`，全局 MCP 工具定义只能计入系统提示词残差，不能单独估算；项目 `.pi/mcp.json` 只统计服务个数。
 8. 范围切换状态存在插件 `storage`，同一会话下次打开会保留上次选的范围。

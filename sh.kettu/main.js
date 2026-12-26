@@ -39,7 +39,6 @@ const MAX_TABLE_TURNS = 200
 const FIXED_CACHE_TTL = 5 * 60_000
 const GLOBAL_CACHE_TTL = 5 * 60_000
 const SKILL_TEXT_PREFIX = 8192
-const MAX_SKILL_FILES_PER_DIR = 300
 
 // ---------- 文本与数字 ----------
 
@@ -158,39 +157,31 @@ function shortModel(model) {
 }
 
 /**
- * 从 pi 的模型目录（models-store.json / models.json）里找模型的 contextWindow。
- * 目录形状：{ providers?: {...}, <provider>: { models: [...] } } 或数组 models。
- * @param {any} catalog
- * @param {string | null | undefined} model
- * @returns {{ window: number, provider: string, id: string } | null}
+ * 在 pi-ai 的模型数据（{ api: { "chat:<id>": { id, contextWindow, ... } } }）里找 contextWindow。
+ * 数据按 API 分组，模型对象带 id；逐层找 id 匹配且带 contextWindow 的对象。
+ * @param {any} value
+ * @param {string | null} id
+ * @returns {number | null}
  */
-function findModelWindow(catalog, model) {
-  if (!catalog || typeof catalog !== 'object' || !model) return null
-  const root = catalog.providers && typeof catalog.providers === 'object' ? catalog.providers : catalog
-  const full = model.trim().replace(/^["']|["']$/g, '')
-  const short = shortModel(model)
-  /** @type {{ window: number, provider: string, id: string }[]} */
-  const hits = []
-  for (const [provider, value] of Object.entries(root)) {
-    const rec = asRecord(value)
-    if (!rec) continue
-    const rawModels = rec.models
-    const models = Array.isArray(rawModels)
-      ? rawModels
-      : rawModels && typeof rawModels === 'object'
-        ? Object.values(rawModels)
-        : []
-    for (const item of models) {
-      const m = asRecord(item)
-      if (!m || typeof m.id !== 'string') continue
-      if (m.id !== full && m.id !== short) continue
-      const rawWindow = m.contextWindow ?? (asRecord(m.limit)?.context)
-      const window = toNumberOrNull(rawWindow)
-      if (window === null || window <= 0) continue
-      hits.push({ window, provider, id: m.id })
+function findWindowDeep(value, id) {
+  if (!value || typeof value !== 'object' || !id) return null
+  const seen = new Set()
+  /** @type {any[]} */
+  const stack = [value]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue
+    seen.add(cur)
+    if (!Array.isArray(cur) && typeof cur.id === 'string' && cur.id === id) {
+      const raw = cur.contextWindow ?? asRecord(cur.limit)?.context
+      const window = toNumberOrNull(raw)
+      if (window !== null && window > 0) return window
+    }
+    for (const child of Object.values(cur)) {
+      if (child && typeof child === 'object') stack.push(child)
     }
   }
-  return hits[0] ?? null
+  return null
 }
 
 // ---------- 技能扫描 ----------
@@ -599,12 +590,36 @@ async function readTextPrefix(path) {
 }
 
 /**
+ * files.stat：不存在时返回 null，够避免对缺失文件发 files.read 让 Kettu 日志刷 "There is nothing"。
+ * @param {string} path
+ * @returns {Promise<import('../index').PluginFileInfo | null>}
+ */
+async function statPath(path) {
+  try {
+    const info = await kettu.call('files.stat', { path })
+    if (!info || typeof info !== 'object') return null
+    return /** @type {import('../index').PluginFileInfo} */ (info)
+  } catch {
+    return null
+  }
+}
+
+/** @param {string} path */
+async function existsFile(path) {
+  const info = await statPath(path)
+  return !!info && info.kind === 'file'
+}
+
+/**
  * 列一个目录的直接子项（不递归：技能目录常有几千个附带文件，只列一级再读 SKILL.md 更省）。
+ * 先 stat，避免目录不存在时 files.list 报错刷日志。
  * @param {string} dir
  * @param {number} limit
  */
 async function listFiles(dir, limit) {
   try {
+    const info = await statPath(dir)
+    if (!info || info.kind === 'file') return []
     const res = await kettu.call('files.list', { path: dir, limit })
     return Array.isArray(res?.entries) ? res.entries : []
   } catch {
@@ -612,76 +627,160 @@ async function listFiles(dir, limit) {
   }
 }
 
-/**
- * 把一个技能目录里的一级子项变成候选的 SKILL.md 路径（技能规范是 <技能名>/SKILL.md）。
- * @param {string} dir
- */
-async function skillCandidatesIn(dir) {
-  const entries = await listFiles(dir, 500)
-  /** @type {string[]} */
-  const out = []
-  for (const entry of entries) {
-    const raw = typeof entry?.path === 'string' ? entry.path : ''
-    if (!raw) continue
-    const isAbsolute = raw.startsWith('/') || raw.startsWith('~/')
-    const full = isAbsolute ? raw : joinPath(dir, raw)
-    if (raw.endsWith('SKILL.md')) {
-      out.push(full)
-      continue
-    }
-    const name = raw.replace(/\/+$/, '').split('/').pop() ?? ''
-    if (name === '' || name.startsWith('.') || name === 'node_modules') continue
-    if (entry.kind === undefined || entry.kind === 'folder' || entry.kind === 'other') {
-      out.push(joinPath(full, 'SKILL.md'))
-    }
-  }
-  return out.slice(0, MAX_SKILL_FILES_PER_DIR)
-}
-
 // ---------- 固定开销扫描（pi 适配器） ----------
 
 /** @typedef {{ key: string, label: string, tokens: number | null, path: string, note?: string }} FixedItem */
 /** @typedef {{ supported: boolean, items: FixedItem[], scannedSum: number, skillsCount: number, warnings: string[] }} FixedScan */
 
-/** @type {{ at: number, catalog: any } | null} */
-let modelCatalogCache = null
+/** @typedef {{ version: string | null, versionDir: string | null, dataDir: string | null, files: string[] }} PiInstallInfo */
+/** @type {{ at: number, info: PiInstallInfo } | null} */
+let piInstallCache = null
+/** @type {{ at: number, version: string, files: Map<string, any> } | null} */
+let piProviderDataCache = null
+/** @type {Map<string, { at: number, hit: { window: number, provider: string, id: string } | null }>} */
+const modelWindowCache = new Map()
 /** @type {{ at: number, skills: { name: string, description: string, location: string }[] } | null} */
 let globalSkillsCache = null
 /** @type {Map<string, { at: number, scan: FixedScan }>} */
 const fixedScanCache = new Map()
 
+const PI_AI_DATA_REL = 'node_modules/@earendil-works/pi-ai/dist/providers/data'
+
 function resetCaches() {
-  modelCatalogCache = null
+  piInstallCache = null
+  piProviderDataCache = null
+  modelWindowCache.clear()
   globalSkillsCache = null
   fixedScanCache.clear()
 }
 
-/** @returns {Promise<any>} */
-async function loadModelCatalog() {
-  if (modelCatalogCache && Date.now() - modelCatalogCache.at < GLOBAL_CACHE_TTL) {
-    return modelCatalogCache.catalog
+/** @param {string} a @param {string} b */
+function compareVersions(a, b) {
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (d !== 0) return d
   }
-  const text = await readTextFile('~/.pi/agent/models-store.json')
-  const catalog = text ? parseJson(text) : null
-  modelCatalogCache = { at: Date.now(), catalog }
-  return catalog
+  return 0
 }
 
 /**
- * pi 设置里声明的 npm 包自带的技能目录（如 superpowers-zh、pi-lens、pi-subagents）。
+ * 找 pi 安装的当前版本与 pi-ai 内置的模型数据目录。
+ * 不读 ~/.pi/agent/models-store.json：它在 Kettu 的受保护路径里（settings 文件名），插件读不到。
+ * @returns {Promise<PiInstallInfo>}
+ */
+async function piInstallInfo() {
+  if (piInstallCache && Date.now() - piInstallCache.at < GLOBAL_CACHE_TTL) return piInstallCache.info
+  /** @type {string | null} */
+  let version = null
+  if (await existsFile('~/.pi/agent/install/current-version')) {
+    const text = (await readTextFile('~/.pi/agent/install/current-version', 1024)) ?? ''
+    const v = text.trim()
+    if (/^\d+(?:\.\d+)*$/.test(v)) version = v
+  }
+  if (!version) {
+    const releases = await listFiles('~/.pi/agent/install/releases', 100)
+    const names = releases
+      .map((entry) => String(entry?.path ?? '').replace(/\/+$/, '').split('/').pop() ?? '')
+      .filter((name) => /^\d+(?:\.\d+)*$/.test(name))
+      .sort(compareVersions)
+    version = names.length > 0 ? names[names.length - 1] : null
+  }
+  /** @type {PiInstallInfo} */
+  const info = { version, versionDir: null, dataDir: null, files: [] }
+  if (version) {
+    info.versionDir = `~/.pi/agent/install/releases/${version}`
+    info.dataDir = `${info.versionDir}/${PI_AI_DATA_REL}`
+    const entries = await listFiles(info.dataDir, 200)
+    info.files = entries
+      .map((entry) => String(entry?.path ?? '').replace(/\/+$/, '').split('/').pop() ?? '')
+      .filter((name) => name.endsWith('.json') && !name.startsWith('.'))
+      .sort()
+  }
+  piInstallCache = { at: Date.now(), info }
+  return info
+}
+
+/**
+ * @param {string} version
+ * @param {string} file
+ * @returns {Promise<any>}
+ */
+async function providerData(version, file) {
+  if (
+    piProviderDataCache &&
+    piProviderDataCache.version === version &&
+    Date.now() - piProviderDataCache.at < GLOBAL_CACHE_TTL &&
+    piProviderDataCache.files.has(file)
+  ) {
+    return piProviderDataCache.files.get(file)
+  }
+  const path = `~/.pi/agent/install/releases/${version}/${PI_AI_DATA_REL}/${file}`
+  if (!(await existsFile(path))) return null
+  const text = await readTextFile(path, 524_288)
+  const parsed = text ? parseJson(text) : null
+  if (!parsed) return null
+  if (!piProviderDataCache || piProviderDataCache.version !== version) {
+    piProviderDataCache = { at: Date.now(), version, files: new Map() }
+  }
+  piProviderDataCache.at = Date.now()
+  piProviderDataCache.files.set(file, parsed)
+  return parsed
+}
+
+/**
+ * 查模型窗口：用 pi-ai 内置模型数据（按 provider 前缀选文件；没有前缀就逐个文件找）。
+ * 模型 id 形如 `opencode-go/deepseek-v4.1-flash` 或 `deepseek-v4.1-flash`。
+ * @param {string | null | undefined} rawModel
+ * @returns {Promise<{ window: number, provider: string, id: string } | null>}
+ */
+async function resolveModelWindow(rawModel) {
+  const raw = typeof rawModel === 'string' ? rawModel.trim().replace(/^["']|["']$/g, '') : ''
+  if (!raw) return null
+  const cached = modelWindowCache.get(raw)
+  if (cached && Date.now() - cached.at < GLOBAL_CACHE_TTL) return cached.hit
+  /** @type {{ window: number, provider: string, id: string } | null} */
+  let hit = null
+  const info = await piInstallInfo()
+  if (info.version && info.dataDir) {
+    const short = shortModel(raw) ?? raw
+    const provider = raw.includes('/') ? raw.slice(0, raw.indexOf('/')) : null
+    const safeProvider = provider && /^[A-Za-z0-9._-]+$/.test(provider) ? provider : null
+    /** @type {string[]} */
+    const files = []
+    if (safeProvider && info.files.includes(`${safeProvider}.json`)) files.push(`${safeProvider}.json`)
+    for (const file of info.files) if (!files.includes(file)) files.push(file)
+    for (const file of files) {
+      const data = await providerData(info.version, file)
+      if (!data) continue
+      const window = findWindowDeep(data, short)
+      if (window !== null) {
+        hit = { window, provider: provider ?? file.replace(/\.json$/, ''), id: short }
+        break
+      }
+    }
+  }
+  modelWindowCache.set(raw, { at: Date.now(), hit })
+  return hit
+}
+
+/**
+ * pi 的 npm 扩展包目录（~/.pi/agent/npm/package.json 的 dependencies）。
+ * 不读 settings.json（被 Kettu 的受保护路径挡住）；package.json 是可读的。
  * @returns {Promise<string[]>}
  */
 async function packageSkillDirs() {
-  const text = await readTextFile('~/.pi/agent/settings.json', 262_144)
+  const path = '~/.pi/agent/npm/package.json'
+  if (!(await existsFile(path))) return []
+  const text = await readTextFile(path, 262_144)
   const parsed = text ? parseJson(text) : null
-  const packages = Array.isArray(parsed?.packages) ? parsed.packages : []
+  const deps = parsed?.dependencies && typeof parsed.dependencies === 'object' ? Object.keys(parsed.dependencies) : []
   /** @type {string[]} */
   const dirs = []
-  for (const entry of packages) {
-    if (typeof entry !== 'string') continue
-    if (!entry.startsWith('npm:')) continue
-    const name = entry.slice(4).trim()
-    if (!name || name.includes('..')) continue
+  for (const name of deps) {
+    if (typeof name !== 'string' || !name || name.includes('..')) continue
+    if (!/^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+$/.test(name)) continue
     dirs.push(`~/.pi/agent/npm/node_modules/${name}/skills`)
   }
   return dirs
@@ -689,14 +788,37 @@ async function packageSkillDirs() {
 
 /**
  * 扫描一组目录下的 SKILL.md，返回模型可见的技能（跳过 disable-model-invocation: true）。
+ * 先按技能文件夹名去重（~/.pi/agent/skills 与 ~/.agents/skills 常指向同一目录），避免重复读文件。
  * @param {string[]} dirs
  */
 async function scanSkillDirs(dirs) {
   /** @type {{ name: string, description: string, location: string }[]} */
   const out = []
+  const seenFolders = new Set()
   for (const dir of dirs) {
-    const skillFiles = await skillCandidatesIn(dir)
-    for (const location of skillFiles) {
+    const entries = await listFiles(dir, 500)
+    for (const entry of entries) {
+      const raw = typeof entry?.path === 'string' ? entry.path : ''
+      if (!raw) continue
+      const isAbsolute = raw.startsWith('/') || raw.startsWith('~/')
+      const full = isAbsolute ? raw : joinPath(dir, raw)
+      /** @type {string} */
+      let location
+      /** @type {string} */
+      let folderKey
+      if (raw.endsWith('SKILL.md')) {
+        location = full
+        folderKey = full
+      } else {
+        const name = raw.replace(/\/+$/, '').split('/').pop() ?? ''
+        if (name === '' || name.startsWith('.') || name === 'node_modules') continue
+        if (!(entry.kind === undefined || entry.kind === 'folder' || entry.kind === 'other')) continue
+        location = joinPath(full, 'SKILL.md')
+        folderKey = name.toLowerCase()
+      }
+      if (seenFolders.has(folderKey)) continue
+      seenFolders.add(folderKey)
+      if (!(await existsFile(location))) continue
       const text = await readTextPrefix(location)
       if (!text) continue
       const fm = parseFrontmatter(text)
@@ -751,7 +873,7 @@ async function scanSkills(projectPath) {
   return all
 }
 
-const AGENT_FILE_NAMES = ['AGENTS.override.md', 'AGENTS.md', 'AGENTS.MD', 'CLAUDE.md', 'CLAUDE.MD']
+const AGENT_FILE_NAMES = ['AGENTS.override.md', 'AGENTS.md', 'CLAUDE.md']
 
 /**
  * 在一个目录里找 pi 的上下文文件（同目录优先级 override > AGENTS > CLAUDE）。
@@ -761,10 +883,31 @@ const AGENT_FILE_NAMES = ['AGENTS.override.md', 'AGENTS.md', 'AGENTS.MD', 'CLAUD
 async function findContextFile(dir) {
   for (const name of AGENT_FILE_NAMES) {
     const path = joinPath(dir, name)
+    if (!(await existsFile(path))) continue
     const text = await readTextFile(path, 524_288)
     if (text !== null) return { path, text }
   }
   return null
+}
+
+/** @param {string} dir */
+function isHomeDir(dir) {
+  return (
+    /^\/Users\/[^/]+$/.test(dir) ||
+    /^\/home\/[^/]+$/.test(dir) ||
+    /^[A-Za-z]:\\Users\\[^\\]+$/.test(dir)
+  )
+}
+
+/** @param {string} dir */
+function isAboveHome(dir) {
+  return (
+    dir === '/' ||
+    /^\/Users$/.test(dir) ||
+    /^\/home$/.test(dir) ||
+    /^[A-Za-z]:\\?$/.test(dir) ||
+    /^[A-Za-z]:\\Users$/i.test(dir)
+  )
 }
 
 /**
@@ -790,11 +933,12 @@ async function scanAgentsFiles(projectPath) {
   const projectHits = []
   if (projectPath) {
     let dir = projectPath.replace(/\/+$/, '')
-    for (let i = 0; i < 10 && dir; i++) {
+    for (let i = 0; i < 12 && dir; i++) {
       const hit = await findContextFile(dir)
       if (hit) projectHits.push({ path: hit.path, tokens: estimateTokens(hit.text) })
+      if (isHomeDir(dir)) break
       const parent = parentDir(dir)
-      if (parent === dir) break
+      if (parent === dir || isAboveHome(parent)) break
       dir = parent
     }
   }
@@ -816,7 +960,8 @@ async function scanAgentsFiles(projectPath) {
 
 /** */
 async function scanMemoryConfig() {
-  const text = await readTextFile('~/.pi/agent/hermes-memory-config.json', 65_536)
+  const configPath = '~/.pi/agent/hermes-memory-config.json'
+  const text = (await existsFile(configPath)) ? await readTextFile(configPath, 65_536) : null
   if (text === null) {
     return {
       tokens: 0,
@@ -829,7 +974,8 @@ async function scanMemoryConfig() {
   if (mode === 'legacy-inject') {
     let combined = ''
     for (const file of ['MEMORY.md', 'USER.md']) {
-      combined += (await readTextFile(`~/.pi/agent/pi-hermes-memory/${file}`, 524_288)) ?? ''
+      const path = `~/.pi/agent/pi-hermes-memory/${file}`
+      if (await existsFile(path)) combined += (await readTextFile(path, 524_288)) ?? ''
     }
     return {
       tokens: estimateTokens(combined),
@@ -845,28 +991,29 @@ async function scanMemoryConfig() {
 }
 
 /**
+ * Kettu 不开放读取 ~/.pi/agent/mcp.json（settings 文件名受保护）；只扫项目里的 .pi/mcp.json。
  * @param {string | null} projectPath
  */
 async function scanMcpConfig(projectPath) {
-  const paths = ['~/.pi/agent/mcp.json']
-  if (projectPath) paths.push(joinPath(projectPath, '.pi/mcp.json'))
   let servers = 0
   /** @type {string[]} */
   const found = []
-  for (const path of paths) {
-    const text = await readTextFile(path, 262_144)
-    if (text === null) continue
-    const cfg = parseJson(text)
-    const mcpServers = cfg && typeof cfg === 'object' ? cfg.mcpServers : null
-    if (mcpServers && typeof mcpServers === 'object') {
-      const count = Object.keys(mcpServers).length
-      if (count > 0) {
-        servers += count
-        found.push(path)
+  if (projectPath) {
+    const path = joinPath(projectPath, '.pi/mcp.json')
+    if (await existsFile(path)) {
+      const text = await readTextFile(path, 262_144)
+      const cfg = text ? parseJson(text) : null
+      const mcpServers = cfg && typeof cfg === 'object' ? cfg.mcpServers : null
+      if (mcpServers && typeof mcpServers === 'object') {
+        const count = Object.keys(mcpServers).length
+        if (count > 0) {
+          servers += count
+          found.push(path)
+        }
       }
     }
   }
-  return { servers, found, checked: paths }
+  return { servers, found }
 }
 
 /**
@@ -879,8 +1026,15 @@ async function scanFixed(session) {
   const isPi = agent === 'pi' || agent.startsWith('pi~')
   if (!isPi) return { supported: false, items: [], scannedSum: 0, skillsCount: 0, warnings: [] }
 
-  const projectPath = typeof session.projectPath === 'string' && session.projectPath !== '' ? session.projectPath : null
-  const cacheKey = `${projectPath ?? ''}|${session.projectKey ?? ''}`
+  const projectKey = typeof session.projectKey === 'string' && session.projectKey !== '' ? session.projectKey : null
+  const rawProjectPath =
+    typeof session.projectPath === 'string' && session.projectPath !== '' ? session.projectPath : null
+  // scratch 会话（projectKey 为空）的项目路径在 Kettu 自己的数据目录里，不开放读；也不去扫它的上级目录。
+  const projectPath =
+    projectKey && rawProjectPath && !/[/\\](?:Application Support[/\\]Kettu|\.local[/\\]share[/\\]kettu)[/\\]/i.test(rawProjectPath)
+      ? rawProjectPath
+      : null
+  const cacheKey = `${projectPath ?? ''}|${projectKey ?? ''}`
   const cached = fixedScanCache.get(cacheKey)
   if (cached && Date.now() - cached.at < FIXED_CACHE_TTL) return cached.scan
 
@@ -905,12 +1059,12 @@ async function scanFixed(session) {
     {
       key: 'mcp',
       label: 'MCP 工具定义',
-      tokens: mcp.servers > 0 ? null : 0,
-      path: mcp.found.length > 0 ? mcp.found.join(' + ') : '~/.pi/agent/mcp.json（未找到）',
+      tokens: null,
+      path: mcp.found.length > 0 ? mcp.found.join(' + ') : '~/.pi/agent/mcp.json（Kettu 不开放读取）',
       note:
         mcp.servers > 0
-          ? `发现 ${mcp.servers} 个 MCP 服务；工具 schema 无法读取，计入系统提示词残差`
-          : '未发现 pi MCP 配置（Kettu 自带工具定义计入系统提示词残差）',
+          ? `项目 .pi/mcp.json 有 ${mcp.servers} 个 MCP 服务；工具 schema 无法读取，计入系统提示词残差`
+          : 'Kettu 不开放读取 pi 的全局 mcp.json；MCP 工具定义（若有）计入系统提示词残差',
     },
     {
       key: 'skills',
@@ -1128,8 +1282,7 @@ async function billData(request) {
   const model = shortModel(rawModel)
   let windowTokens = null
   if (scan.supported) {
-    const catalog = await loadModelCatalog()
-    const hit = findModelWindow(catalog, session.model) ?? findModelWindow(catalog, latestUsage?.model)
+    const hit = (await resolveModelWindow(session.model)) ?? (await resolveModelWindow(latestUsage?.model))
     if (hit) windowTokens = hit.window
   }
 
@@ -1752,7 +1905,9 @@ kettu.on('view.action', async ({ view, action, row, context }) => {
 exports.__internals = {
   estimateTokens,
   estimateToolTokens,
-  findModelWindow,
+  findWindowDeep,
+  resolveModelWindow,
+  piInstallInfo,
   shortModel,
   parseFrontmatter,
   skillBlock,

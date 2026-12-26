@@ -33,9 +33,17 @@ const SESSION = {
   lastTurn: null,
 }
 
-const CATALOG = JSON.stringify({
-  'opencode-go': {
-    models: [{ id: 'deepseek-v4.1-flash', contextWindow: 1000000, maxTokens: 384000 }],
+const PI_VERSION = '1.12.0'
+const PI_DATA_DIR = `~/.pi/agent/install/releases/${PI_VERSION}/node_modules/@earendil-works/pi-ai/dist/providers/data`
+const PI_DATA_FILE = `${PI_DATA_DIR}/opencode-go.json`
+const PROVIDER_DATA = JSON.stringify({
+  'openai-completions': {
+    'chat:deepseek-v4.1-flash': {
+      id: 'deepseek-v4.1-flash',
+      name: 'DeepSeek V4.1 Flash',
+      contextWindow: 1000000,
+      maxTokens: 384000,
+    },
   },
 })
 
@@ -169,6 +177,16 @@ function loadPlugin({
         }
         return out
       }
+      if (name === 'files.stat') {
+        const p = args[0].path
+        if (Object.prototype.hasOwnProperty.call(state.files, p)) {
+          return { path: p, kind: 'file', size: state.files[p].length, modifiedAt: 0, link: false }
+        }
+        if (Object.prototype.hasOwnProperty.call(state.dirs, p)) {
+          return { path: p, kind: 'folder', size: null, modifiedAt: 0, link: false }
+        }
+        return null
+      }
       if (name === 'files.read') {
         const opts = args[0]
         const content = state.files[opts.path]
@@ -210,8 +228,8 @@ function defaultStorage(usage = usageRaw()) {
 
 function defaultFiles() {
   return {
-    '~/.pi/agent/models-store.json': CATALOG,
-    '~/.pi/agent/settings.json': JSON.stringify({ packages: [] }),
+    '~/.pi/agent/install/current-version': PI_VERSION,
+    [PI_DATA_FILE]: PROVIDER_DATA,
     [SKILL_PATH]: SKILL_TEXT,
   }
 }
@@ -219,6 +237,7 @@ function defaultFiles() {
 function defaultDirs() {
   return {
     '~/.pi/agent/skills': [{ path: 'demo', kind: 'folder' }],
+    [PI_DATA_DIR]: [{ path: 'opencode-go.json', kind: 'file' }],
   }
 }
 
@@ -253,25 +272,16 @@ test('estimateTokens：中英文分开折算', () => {
   assert.equal(fmtPct(0.12345), '12.3%')
 })
 
-test('shortModel 与 findModelWindow：从 pi 模型目录取窗口', () => {
-  const { shortModel, findModelWindow } = loadPlugin().plugin.__internals
+test('shortModel 与 findWindowDeep：从 pi-ai 模型数据取窗口', () => {
+  const { shortModel, findWindowDeep } = loadPlugin().plugin.__internals
   assert.equal(shortModel('opencode-go/deepseek-v4.1-flash'), 'deepseek-v4.1-flash')
   assert.equal(shortModel('  "glm-5.3" '), 'glm-5.3')
   assert.equal(shortModel(''), null)
-  const catalog = JSON.parse(CATALOG)
-  assert.deepEqual(findModelWindow(catalog, 'deepseek-v4.1-flash'), {
-    window: 1000000,
-    provider: 'opencode-go',
-    id: 'deepseek-v4.1-flash',
-  })
-  assert.deepEqual(findModelWindow(catalog, 'opencode-go/deepseek-v4.1-flash')?.window, 1000000)
-  // providers 包一层 + models 为对象
-  const wrapped = {
-    providers: { x: { models: { m: { id: 'm', limit: { context: 128000 } } } } },
-  }
-  assert.equal(findModelWindow(wrapped, 'x/m')?.window, 128000)
-  assert.equal(findModelWindow(catalog, 'nope'), null)
-  assert.equal(findModelWindow(null, 'x'), null)
+  const providerData = JSON.parse(PROVIDER_DATA)
+  assert.equal(findWindowDeep(providerData, 'deepseek-v4.1-flash'), 1000000)
+  assert.equal(findWindowDeep({ x: { m: { id: 'm', limit: { context: 128000 } } } }, 'm'), 128000)
+  assert.equal(findWindowDeep(providerData, 'nope'), null)
+  assert.equal(findWindowDeep(null, 'm'), null)
 })
 
 test('parseFrontmatter 与 skillBlock', () => {
@@ -512,7 +522,7 @@ test('view.data：完整账单（最新一轮）', async () => {
   assert.equal(skillRow.cells.tokens, M.fmtInt(expectedSkillTokens))
   const systemRow = fixedTable.rows.find((r) => r.id === 'fixed-system')
   assert.equal(systemRow.cells.tokens, M.fmtInt(fixedTokens - expectedSkillTokens))
-  assert.ok(fixedTable.rows.some((r) => r.id === 'fixed-mcp' && r.cells.tokens === '0'))
+  assert.ok(fixedTable.rows.some((r) => r.id === 'fixed-mcp' && r.cells.tokens === '—'))
   assert.ok(disclosure.blocks[1].text.includes('残差'))
 
   // 工具输出排行
@@ -707,7 +717,10 @@ test('view.data：技能扫描跳过 disable-model-invocation 并按名字去重
 })
 
 test('view.data：模型不在目录里时百分比留空', async () => {
-  const files = { ...defaultFiles(), '~/.pi/agent/models-store.json': JSON.stringify({ other: { models: [] } }) }
+  const files = {
+    ...defaultFiles(),
+    [PI_DATA_FILE]: JSON.stringify({ 'openai-completions': { 'chat:other': { id: 'other', contextWindow: 1000 } } }),
+  }
   const { emit } = loadPlugin({ storage: defaultStorage(), files, dirs: defaultDirs() })
   const out = await emit('view.data', viewRequest())
   const stats = statsOf(out)
@@ -715,6 +728,25 @@ test('view.data：模型不在目录里时百分比留空', async () => {
   assert.equal(stats[1].note, '未找到模型窗口')
   const chart = blockOf(out, 'chart')
   assert.deepEqual(chart.series.map((s) => s.name), ['每轮上下文峰值'])
+})
+
+test('view.data：只有用量记录里的裸模型名时也能查窗口', async () => {
+  const session = { ...SESSION, model: null }
+  const { emit } = loadPlugin({ storage: defaultStorage(), files: defaultFiles(), dirs: defaultDirs() })
+  const out = await emit('view.data', viewRequest({ context: { session, project: null } }))
+  assert.equal(statsOf(out)[1].value, '4.2%')
+  assert.equal(statsOf(out)[1].note, '窗口 1,000,000 token')
+})
+
+test('view.data：不读 Kettu 受保护路径（models-store/settings/全局 mcp.json）', async () => {
+  const { emit, calls } = loadPlugin({ storage: defaultStorage(), files: defaultFiles(), dirs: defaultDirs() })
+  await emit('view.data', viewRequest())
+  const readPaths = calls.filter(([name]) => name === 'files.read').map(([, options]) => options.path)
+  assert.ok(readPaths.includes(PI_DATA_FILE))
+  assert.ok(readPaths.includes('~/.pi/agent/install/current-version'))
+  assert.ok(!readPaths.includes('~/.pi/agent/models-store.json'))
+  assert.ok(!readPaths.includes('~/.pi/agent/settings.json'))
+  assert.ok(!readPaths.includes('~/.pi/agent/mcp.json'))
 })
 
 test('view.data：有回落时曲线加疑似压缩系列与发现', async () => {
