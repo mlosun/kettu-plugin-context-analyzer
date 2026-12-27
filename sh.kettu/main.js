@@ -406,13 +406,16 @@ function estimateHistoryBefore(turns, beforeTurn) {
   return total
 }
 
+/** @typedef {{ tokens: number, turn: number | null, clean: boolean, clamped: boolean, source: 'pi-log' | 'turn' }} FixedMeasure */
+
 /**
  * 用实测总量反推每轮固定开销：取最早一个 requestCount === 1 的轮次（没有工具循环，
  * 请求输入 = 固定开销 + 之前历史 + 本轮用户消息）；没有这种轮次就取最早一轮，
  * 同时减去该轮全部内容（偏低估/近似）。
+ * 只有在拿不到 pi 会话日志首请求时才用；会话中途装插件时会偏高（历史里有没算到的内容）。
  * @param {import('../index').SessionTurn[]} turns
  * @param {UsageTurn[]} usage
- * @returns {{ tokens: number, turn: number, clean: boolean, clamped: boolean } | null}
+ * @returns {FixedMeasure | null}
  */
 function measureFixed(turns, usage) {
   if (turns.length === 0 || usage.length === 0) return null
@@ -435,6 +438,7 @@ function measureFixed(turns, usage) {
       turn: u.n,
       clean: u.requestCount === 1,
       clamped: raw < 0,
+      source: 'turn',
     }
   }
   return null
@@ -652,6 +656,7 @@ function resetCaches() {
   modelWindowCache.clear()
   globalSkillsCache = null
   fixedScanCache.clear()
+  piLogFixedCache.clear()
 }
 
 /** @param {string} a @param {string} b */
@@ -1149,6 +1154,156 @@ async function readSessionTurns(sessionId) {
   return { turns, total: Math.max(total, turns.length), truncated, error: null }
 }
 
+// ---------- pi 会话日志：首请求输入 → 固定开销 ----------
+
+/** @type {Map<string, { at: number, hit: FixedMeasure | null }>} */
+const piLogFixedCache = new Map()
+
+/** @param {string} text */
+function normalizeMatchText(text) {
+  return text.replace(/\s+/g, '').toLowerCase()
+}
+
+/** @param {string} projectPath */
+function piSessionDirFor(projectPath) {
+  const cwd = projectPath.replace(/[/\\]+$/, '')
+  if (!cwd) return null
+  const slug = cwd.replace(/[/\\:]/g, '-')
+  return `~/.pi/agent/sessions/-${slug}--`
+}
+
+/** @param {string} name */
+function parsePiFileTime(name) {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z_/.exec(name)
+  if (!m) return null
+  const t = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`)
+  return Number.isFinite(t) ? t : null
+}
+
+/**
+ * 从 pi 会话 JSONL 开头解析首条用户消息与首个 assistant 请求的输入 token。
+ * @param {string} text
+ * @returns {{ firstUser: string | null, firstInput: number | null, names: string[] } | null}
+ */
+function parsePiSessionPrefix(text) {
+  /** @type {string | null} */
+  let firstUser = null
+  /** @type {number | null} */
+  let firstInput = null
+  /** @type {string[]} */
+  const names = []
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let o
+    try {
+      o = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (o?.type === 'session_info' && typeof o.name === 'string' && o.name !== '') names.push(o.name)
+    if (o?.type !== 'message' || !o.message) continue
+    const msg = o.message
+    if (msg.role === 'user' && firstUser === null) {
+      const content = msg.content
+      if (typeof content === 'string') firstUser = content
+      else if (Array.isArray(content)) {
+        firstUser = content
+          .map((block) => (block && typeof block === 'object' && typeof block.text === 'string' ? block.text : ''))
+          .join('')
+      } else firstUser = ''
+    } else if (msg.role === 'assistant' && firstInput === null && firstUser !== null) {
+      const usage = msg.usage && typeof msg.usage === 'object' ? msg.usage : null
+      const input =
+        usage && typeof usage === 'object'
+          ? toNumber(usage.input) + toNumber(usage.cacheRead) + toNumber(usage.cacheWrite)
+          : 0
+      if (input > 0) firstInput = input
+    }
+  }
+  if (firstInput === null) return null
+  return { firstUser, firstInput, names }
+}
+
+/**
+ * @param {import('../index').SessionInfo} session
+ * @param {import('../index').SessionTurn[]} turns
+ * @returns {Promise<FixedMeasure | null>}
+ */
+async function estimateFixedFromPiSession(session, turns) {
+  if (typeof session.projectPath !== 'string' || session.projectPath === '') return null
+  const cached = piLogFixedCache.get(session.id)
+  if (cached && Date.now() - cached.at < GLOBAL_CACHE_TTL) return cached.hit
+  /** @type {FixedMeasure | null} */
+  let hit = null
+  try {
+    hit = await findFixedInPiLog(session, turns)
+  } catch {
+    hit = null
+  }
+  piLogFixedCache.set(session.id, { at: Date.now(), hit })
+  return hit
+}
+
+/**
+ * 找当前会话对应的 pi 会话日志（按项目目录找文件、按标题或首条用户消息确认），
+ * 用「首请求输入 token − 首条用户消息估算」得到固定开销。
+ * @param {import('../index').SessionInfo} session
+ * @param {import('../index').SessionTurn[]} turns
+ * @returns {Promise<FixedMeasure | null>}
+ */
+async function findFixedInPiLog(session, turns) {
+  const projectPath = typeof session.projectPath === 'string' ? session.projectPath : ''
+  const dir = piSessionDirFor(projectPath)
+  if (!dir) return null
+  const entries = await listFiles(dir, 1000)
+  const files = entries
+    .filter((entry) => typeof entry?.path === 'string' && entry.path.toLowerCase().endsWith('.jsonl'))
+    .map((entry) => {
+      const rawPath = /** @type {string} */ (entry.path)
+      const name = rawPath.replace(/\\/g, '/').split('/').pop() ?? rawPath
+      const full = rawPath.startsWith('/') || rawPath.startsWith('~/') ? rawPath : `${dir}/${rawPath}`
+      return { path: full, name, ts: parsePiFileTime(name) }
+    })
+  if (files.length === 0) return null
+  const created = typeof session.createdAt === 'number' ? session.createdAt : 0
+  files.sort((a, b) => {
+    if (a.ts === null && b.ts === null) return 0
+    if (a.ts === null) return 1
+    if (b.ts === null) return -1
+    if (!created) return (b.ts ?? 0) - (a.ts ?? 0)
+    return Math.abs(a.ts - created) - Math.abs(b.ts - created)
+  })
+  const title = normalizeMatchText(typeof session.title === 'string' ? session.title : '')
+  const firstTurn = turns.find((t) => typeof t.user === 'string' && t.user.trim() !== '')
+  const userNorm = firstTurn ? normalizeMatchText(firstTurn.user) : ''
+  const headSnippet = userNorm.slice(0, 80)
+  const tailSnippet = userNorm.slice(-60)
+  for (const file of files.slice(0, 8)) {
+    if (!(await existsFile(file.path))) continue
+    const text = await readTextFile(file.path, 524_288)
+    if (!text) continue
+    const parsed = parsePiSessionPrefix(text)
+    if (!parsed || typeof parsed.firstInput !== 'number' || parsed.firstInput <= 0) continue
+    const firstUserNorm = normalizeMatchText(parsed.firstUser ?? '')
+    const titleMatches = title !== '' && parsed.names.some((name) => normalizeMatchText(name) === title)
+    const userMatches =
+      (headSnippet.length >= 8 && firstUserNorm.includes(headSnippet)) ||
+      (tailSnippet.length >= 8 && tailSnippet !== headSnippet && firstUserNorm.includes(tailSnippet))
+    if (!titleMatches && !userMatches) continue
+    const userTokens = estimateTokens(parsed.firstUser ?? '')
+    const raw = parsed.firstInput - userTokens
+    return {
+      tokens: Math.max(0, Math.round(raw)),
+      turn: null,
+      clean: true,
+      clamped: raw < 0,
+      source: 'pi-log',
+    }
+  }
+  return null
+}
+
 // ---------- 用量事件：记录每轮数字 ----------
 
 /**
@@ -1350,7 +1505,8 @@ async function billData(request) {
   const totalReal = typeof focusUsage?.peakContextTokens === 'number' ? focusUsage.peakContextTokens : null
 
   // 固定开销：实测反推 + 扫描分项
-  const fixedMeasured = measureFixed(turns, usage)
+  const fixedMeasured =
+    (scan.supported ? await estimateFixedFromPiSession(session, turns) : null) ?? measureFixed(turns, usage)
   const fixedBase = fixedMeasured ? fixedMeasured.tokens : scan.scannedSum
   const fixedAvailable = fixedMeasured !== null || scan.supported
   const systemTokens =
@@ -1366,9 +1522,11 @@ async function billData(request) {
       note:
         fixedMeasured === null
           ? '尚无实测，需插件装好后跑完一轮才能校准'
-          : fixedMeasured.clean
-            ? `残差：实测合计 − 其余分项（按第 ${fixedMeasured.turn} 轮反推）`
-            : `残差：按第 ${fixedMeasured.turn} 轮内容反推（该轮含工具循环，近似）`,
+          : fixedMeasured.source === 'pi-log'
+            ? '残差：实测合计 − 其余分项（实测：pi 会话首请求输入 − 首条用户消息）'
+            : fixedMeasured.clean
+              ? `残差：实测合计 − 其余分项（按第 ${fixedMeasured.turn} 轮反推）`
+              : `残差：按第 ${fixedMeasured.turn} 轮内容反推（该轮含工具循环，近似）`,
     })
     fixedItems.push(...scan.items)
   }
@@ -1377,7 +1535,10 @@ async function billData(request) {
       type: 'notice',
       tone: 'warning',
       title: '固定开销反推偏低',
-      text: `按第 ${fixedMeasured.turn} 轮反推得到负数，已按 0 处理；可能是历史对话估算偏高，或该轮上下文被压缩过。`,
+      text:
+        fixedMeasured.source === 'pi-log'
+          ? '首条用户消息估算超过首个请求的输入 token，已按 0 处理。'
+          : `按第 ${fixedMeasured.turn} 轮反推得到负数，已按 0 处理；可能是历史对话估算偏高，或该轮上下文被压缩过。`,
     })
   }
 
@@ -1562,7 +1723,9 @@ async function billData(request) {
     }
     const fixedTotalNote =
       fixedMeasured !== null
-        ? `实测校准 · 取第 ${fixedMeasured.turn} 轮反推，逐项为估算`
+        ? fixedMeasured.source === 'pi-log'
+          ? '实测校准 · pi 会话首请求输入 − 首条用户消息，逐项为估算'
+          : `实测校准 · 取第 ${fixedMeasured.turn} 轮反推，逐项为估算`
         : '扫描估算，尚无实测校准（插件装好后跑完一轮会更新）'
     /** @type {import('../index').DisclosureBlock} */
     const disclosure = {
@@ -1907,6 +2070,9 @@ exports.__internals = {
   estimateToolTokens,
   findWindowDeep,
   resolveModelWindow,
+  parsePiSessionPrefix,
+  piSessionDirFor,
+  estimateFixedFromPiSession,
   piInstallInfo,
   shortModel,
   parseFrontmatter,

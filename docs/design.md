@@ -116,22 +116,38 @@ Kettu 插件 API 没有窗口大小字段（只有插件自己注册模型提供
   百分比显示 `—`，并注明「未找到模型窗口」。
 - 不维护手工表，不设设置项。自定义模型（在 `models.json` / `models-store.json` 里）插件读不到，会显示未找到。
 
-### 固定开销：实测反推 + 配置扫描分项
+### 固定开销：pi 会话首请求实测 + 配置扫描分项
 
-**合计（实测校准）** `measureFixed(turns, usage)`：
+**合计（首选：pi 会话日志首请求）** `estimateFixedFromPiSession(session, turns)`：
+
+1. 由 `session.projectPath` 得到 pi 的会话目录：`~/.pi/agent/sessions/-<路径按 / \ : 换成 - 后的 slug>--`
+   （如 `/Users/m/CNB/x` → `~/.pi/agent/sessions/--Users-m-CNB-x--`）。
+2. 列出目录里的 `.jsonl`，按文件名时间戳（`2026-12-26T16-10-56-590Z_<uuid>.jsonl`）与 `session.createdAt` 的接近程度排序，
+   最多试前 8 个；每个读前 512KB（`files.read` 分块）解析 JSON 行。
+3. 解析首条 `message.role === 'user'` 的文本与第一个带 `usage` 的 `assistant` 消息：
+   `firstInput = usage.input + usage.cacheRead + usage.cacheWrite`（第一个请求的实际输入）。
+4. 用标题（文件里 `session_info.name`，改名后会追加）或首条用户文字（前 80 / 后 60 个非空白字符）确认是当前会话。
+5. `固定开销 = firstInput − estimateTokens(首条用户消息文本)`；结果缓存 5 分钟（`piLogFixedCache`，按会话 id）。
+   首条用户消息包含 Kettu 注入的 `<kettu-guide>` 等文本，正好也是实际请求里带的内容；只取这两个数字，不显示、不入 storage。
+
+**合计（回落：原观测轮次反推）** `measureFixed(turns, usage)`：只有找不到 pi 会话日志时才用：
 
 1. 取「最早一个 `requestCount === 1` 的轮次」——单请求轮次没有工具循环，请求输入 ≈ 固定开销 + 之前历史 + 本轮用户消息。
    `固定开销 = peakContextTokens − estimateHistoryBefore(该轮) − estimateTokens(该轮 user)`。
 2. 没有单请求轮次就取最早一轮，同时减去该轮全部内容（user + assistant + 工具输出），标 `clean: false`（近似）。
 3. 结果为负时夹到 0 并提示（可能是历史估算偏高或该轮被压缩过）。
 4. 仅当该轮的内容能在已读轮次里找到时才用；否则跳过该候选。
-5. 卸装前老会话没有用量记录 → `fixedMeasured = null`。
+5. 卸装前老会话没有用量记录、也没有 pi 日志 → `fixedMeasured = null`。
+
+> `sessions.read` 的历史只含每轮最终 user / assistant 文本与工具调用标题、输出字符数，不含中间 assistant 推理与隐藏注入；
+> 历史越长，反推法越偏高（实测：会话中途装插件的会话会从约 45k 虚高到 116k–472k）。
+> 所以首选 pi 会话日志的首请求，它不受插件安装时间影响；本机 4 个 pi 会话实测约 44,862–45,593 token。
 
 **逐项（配置扫描估算，pi 适配器）**：
 
 | 项 | 估算方式 | 位置 |
 | --- | --- | --- |
-| 系统提示词 + 内置工具定义 | **残差** = 实测合计 − 其余分项（没有实测时显示 `—`）；含未扫描到的工具 schema、Kettu MCP 工具定义与其他注入 | pi 内置 |
+| 系统提示词 + 内置工具定义 | **残差** = 实测合计 − 其余分项（没有实测时显示 `—`）；实测合计优先取 pi 会话首请求输入 − 首条用户消息，退回观测轮次反推时标近似；含未扫描到的工具 schema、Kettu MCP 工具定义与其他注入 | pi 内置 |
 | MCP 工具定义 | 只读项目 `.pi/mcp.json` 的 `mcpServers` 个数；全局 `~/.pi/agent/mcp.json` 在 Kettu 受保护路径里读不到。无法读工具 schema，记 `—` 并计入残差 | `mcp.json` |
 | 技能简介 | 扫描技能目录的 `SKILL.md` frontmatter，按名字去重（先到先得）、跳过 `disable-model-invocation: true`，按 pi 的 `<skill><name/><description/><location/></skill>` 模板合并估算 token | `~/.pi/agent/skills` 等 |
 | 记忆注入 | 读 `~/.pi/agent/hermes-memory-config.json`：`policy-only` 记 0（策略块并入残差）；`legacy-inject` 按 `MEMORY.md` + `USER.md` 全文估算 | `pi-hermes-memory/` |
@@ -147,7 +163,8 @@ Kettu 插件 API 没有窗口大小字段（只有插件自己注册模型提供
 
 Kettu 受保护路径（读不到，插件不尝试）：`~/.pi/agent/` 下文件名属于 settings 的（`models-store.json`、`settings.json`、
 `mcp.json` 等，`models.json` 也在内）；Kettu 自己的数据目录（含 scratch 会话目录，所以 `projectKey` 为空的 scratch 会话不扫项目，
-项目 AGENTS 向上只走到用户主目录为止）。
+项目 AGENTS 向上只走到用户主目录为止）。`~/.pi/agent/sessions/` 下的 `.jsonl` 不在受保护文件名里，可读；只读当前会话对应目录
+前 8 个候选文件的开头，用于固定开销首请求匹配，不展示不保存。
 
 固定开销扫描结果在内存里缓存 5 分钟（`FIXED_CACHE_TTL`，按项目路径 + projectKey）；技能与模型目录另外用 5 分钟全局缓存。
 
@@ -213,8 +230,8 @@ Kettu 受保护路径（读不到，插件不尝试）：`~/.pi/agent/` 下文�
   `projects.paths`；事件 `session.turnEnded`；一个 `page` 视图 `bill`（`pane: true`）；无设置项；最低 Kettu `>=0.1.109`。
 - `sh.kettu/main.js`：上半纯函数（换算、模型目录、frontmatter、固定开销反推、回落检测、工具归类与聚合）；
   下半文件读取、固定开销扫描、会话读取、事件记录与 `view.data` / `view.action` 接线。
-- `test/main.test.mjs`：假 `kettu` 直接 `require` 脚本；27 条测试覆盖纯函数、事件写入、视图数据、范围切换、
-  空状态与错误、技能扫描、窗口缺失、回落、截断、不读受保护路径等。
+- `test/main.test.mjs`：假 `kettu` 直接 `require` 脚本；29 条测试覆盖纯函数、事件写入、视图数据、范围切换、
+  空状态与错误、技能扫描、窗口缺失、回落、截断、pi 会话日志固定开销、不读受保护路径等。
 - `.kettu/listing.json`：Marketplace 发布用的英文兜底名称/简介、中文 locale、标签与示例；`CHANGELOG.md`：发布说明；`AGENTS.md`：本仓库约定。
 - `assets/icon.png`：1024×1024 自绘图标（深色底 + 账单卡片 + 四段构成条 + 环形占比）。
 - `index.d.ts`：拷自 Kettu `packages/plugin-api`（MIT，取自本机 Kettu 0.1.109 对应的类型），Kettu 更新后换一份即可。
@@ -231,4 +248,6 @@ Kettu 受保护路径（读不到，插件不尝试）：`~/.pi/agent/` 下文�
 6. 压缩只能从相邻轮次峰值回落推断，15% / 5,000 token 的阈值是经验值。
 7. 模型窗口依赖 pi-ai 内置模型数据（`providers/data/<provider>.json`）；Kettu 挡住 `models-store.json`，所以自定义模型不在内置数据里时百分比显示 `—`；pi 改数据布局时同样退回 `—`。
 8. Kettu 挡住 `~/.pi/agent/mcp.json`，全局 MCP 工具定义只能计入系统提示词残差，不能单独估算；项目 `.pi/mcp.json` 只统计服务个数。
+9. 固定开销首请求校准依赖 pi 会话日志目录编码、文件名时间戳与 JSONL `usage` 结构；找不到匹配文件时退回观测轮次反推，
+   会话中途装插件且历史较长时该回退值会偏高（已在明细注明）；首条消息若有图片等非文本附件，估算会略偏低。
 8. 范围切换状态存在插件 `storage`，同一会话下次打开会保留上次选的范围。

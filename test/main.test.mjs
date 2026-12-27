@@ -284,6 +284,54 @@ test('shortModel 与 findWindowDeep：从 pi-ai 模型数据取窗口', () => {
   assert.equal(findWindowDeep(null, 'm'), null)
 })
 
+test('parsePiSessionPrefix / piSessionDirFor：取首请求输入与首条用户消息', () => {
+  const { parsePiSessionPrefix, piSessionDirFor } = loadPlugin().plugin.__internals
+  assert.equal(piSessionDirFor('/Users/m/CNB/x'), '~/.pi/agent/sessions/--Users-m-CNB-x--')
+  assert.equal(piSessionDirFor('/Users/m/Library/Application Support/Kettu/scratch/s1'), '~/.pi/agent/sessions/--Users-m-Library-Application Support-Kettu-scratch-s1--')
+  const lines = [
+    { type: 'session', id: 'abc', cwd: '/Users/m/CNB/x' },
+    { type: 'session_info', name: '测试会话' },
+    { type: 'message', message: { role: 'user', content: [{ type: 'text', text: '<kettu-guide>\nhi\n</kettu-guide>\n' + USER1 }] } },
+    { type: 'message', message: { role: 'assistant', content: [], usage: { input: 500, cacheRead: 2500, cacheWrite: 100, output: 10 } } },
+  ]
+    .map((o) => JSON.stringify(o))
+    .join('\n')
+  const parsed = parsePiSessionPrefix(lines + '\n{"type":"message","message":{"role":"user","content":"later"}')
+  assert.equal(parsed.firstInput, 3100)
+  assert.ok(parsed.firstUser.includes(USER1))
+  assert.deepEqual(parsed.names, ['测试会话'])
+  assert.equal(parsePiSessionPrefix('{"type":"message","message":{"role":"user","content":"x"}}'), null)
+})
+
+test('view.data：固定开销优先用 pi 会话首请求输入反推', async () => {
+  const session = { ...SESSION, id: 's-log', title: '测试日志会话', projectPath: '/tmp/proj2', projectKey: null, createdAt: Date.parse('2026-12-26T16:00:00Z') }
+  const dir = '~/.pi/agent/sessions/--tmp-proj2--'
+  const file = `${dir}/2026-12-26T16-05-00-000Z_abcdef.jsonl`
+  const firstUser = '<kettu-guide>\nYou are working in Kettu.\n</kettu-guide>\n' + USER1
+  const log = [
+    { type: 'session', id: 'abcdef', cwd: '/tmp/proj2' },
+    { type: 'message', message: { role: 'user', content: [{ type: 'text', text: firstUser }] } },
+    { type: 'message', message: { role: 'assistant', content: [], usage: { input: 5000, cacheRead: 25000, cacheWrite: 0, output: 100 } } },
+  ]
+    .map((o) => JSON.stringify(o))
+    .join('\n')
+  const files = { ...defaultFiles(), [file]: log }
+  const dirs = { ...defaultDirs(), [dir]: [{ path: '2026-12-26T16-05-00-000Z_abcdef.jsonl', kind: 'file' }] }
+  const { emit, plugin } = loadPlugin({ storage: defaultStorage(), files, dirs })
+  const out = await emit('view.data', viewRequest({ context: { session, project: null } }))
+  const expectedFixed = 30000 - plugin.__internals.estimateTokens(firstUser)
+  const stats = statsOf(out)
+  assert.equal(stats[2].value, plugin.__internals.fmtInt(expectedFixed))
+  const fixedTable = blockOf(out, 'disclosure').blocks.find((b) => b.type === 'table')
+  const systemRow = fixedTable.rows.find((r) => r.id === 'fixed-system')
+  const skillTokens = plugin.__internals.estimateTokens(
+    '<skills>\n' + plugin.__internals.skillBlock({ name: 'demo', description: 'Demo skill for context analyzer tests', location: SKILL_PATH }) + '</skills>',
+  )
+  assert.equal(systemRow.cells.tokens, plugin.__internals.fmtInt(expectedFixed - skillTokens))
+  assert.ok(systemRow.cells.source.note.includes('pi 会话首请求输入'))
+  assert.ok(blockOf(out, 'disclosure').blocks[1].text.includes('pi 会话首请求输入'))
+})
+
 test('parseFrontmatter 与 skillBlock', () => {
   const { parseFrontmatter, skillBlock } = loadPlugin().plugin.__internals
   const fm = parseFrontmatter(SKILL_TEXT)
@@ -324,6 +372,7 @@ test('measureFixed：优先用无工具循环的轮次反推', () => {
     turn: 1,
     clean: true,
     clamped: false,
+    source: 'turn',
   })
   // 第一轮有工具循环时退回全内容扣除，并标 clean: false
   const dirtyUsage = usage.map((u) => ({ ...u, requestCount: 2 }))

@@ -37,8 +37,11 @@ Kettu 插件：**上下文分析器（Context Analyzer）**。在会话侧边栏
 - 项目 `.pi/mcp.json`：只看有没有 MCP 服务（不读环境变量与 token 值进界面）
 - `~/.pi/agent/AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` 及项目目录往上各级同名文件（每个目录取找到的第一个；scratch 会话不扫项目）
 - `~/.pi/agent/AGENTS.md` 等文件先 `files.stat` 查存在再读，不存在不产生读取错误
+- **当前会话的 pi 会话日志开头**（`~/.pi/agent/sessions/<项目目录编码>/*.jsonl` 前 512KB）：解析首条用户消息和第一个 assistant 请求的 `usage`（`input + cacheRead + cacheWrite`），用来算固定开销。
+  先在当前项目对应的会话目录里按文件名时间邻近最多试 8 个文件，用会话标题或首条用户文字确认是当前会话；**只取这两个数字，不展示、不写入 storage**。
+  同一项目目录下其它会话的开头可能被读到以做匹配，但内容不进页面、不保存。找不到匹配文件时退回旧的按观测轮次反推（可能偏高）。
 
-**不读**：`auth.json` 等密钥文件、Kettu 自己的数据、其他会话内容、项目源码。
+**不读**：`auth.json` 等密钥文件、Kettu 自己的数据、其他会话内容（除上面匹配时读到的本地文件开头）、项目源码。
 
 **Kettu 不开放给插件读的**（`files.anywhere` 也读不到）：`~/.pi/agent/models-store.json`、`~/.pi/agent/settings.json`、
 `~/.pi/agent/mcp.json` 这类 settings 文件名，以及 Kettu 自己的数据目录（scratch 会话的项目目录）。插件不会去读它们；
@@ -75,7 +78,8 @@ Kettu 插件：**上下文分析器（Context Analyzer）**。在会话侧边栏
   - 系数写在三处并保持一致：`sh.kettu/main.js` 顶部常量、`docs/design.md`「换算口径」、页面脚注。
   - 页面统一标「分项为估算（约 ±10%）」；构成条会按真实总量校准比例（固定开销保持实测值，其余三项按比例填满剩余），所以四段之和等于实测总量。
 - **固定开销**：每轮都会带上的东西（系统提示词、工具定义、技能简介、记忆注入、AGENTS.md 等）。
-  - 合计用实测反推：取插件装好后最早一个 `requestCount === 1` 的轮次，固定开销 ≈ 该轮 `peakContextTokens` − 之前历史对话估算 − 本轮用户消息估算；没有这种轮次就取最早一轮，同时减去该轮全部内容（近似）。
+  - 合计实测：**pi 会话第一个请求的输入 token**（`usage.input + cacheRead + cacheWrite`，来自当前会话的 pi 会话日志）减去首条用户消息估算。它不受插件何时安装影响，本机几个会话都约 44.9k–45.6k token。
+  - 找不到 pi 会话日志时才退回观测轮次反推：取插件装好后最早一个 `requestCount === 1` 的轮次，`peakContextTokens − 之前历史估算 − 本轮用户消息估算`；没有这种轮次就取最早一轮并减去该轮全部内容。会话中途装插件时这种反推可能偏高，会在明细里注明近似。
   - 逐项来自配置扫描估算（见上面「它读什么」）。第一项「系统提示词 + 内置工具定义」是残差 = 实测合计 − 其余分项，里面还包含未扫描到的工具 schema、Kettu 自带 MCP 工具定义与其他注入。
 - **模型窗口**：Kettu 插件 API 不提供窗口大小；`~/.pi/agent/models-store.json` 又被 Kettu 的受保护路径挡住，插件读不到。
   pi 适配器改为读 pi 安装目录里 **pi-ai 自带的模型数据**（`.../pi-ai/dist/providers/data/<provider>.json`，模型对象带 `contextWindow`），用 `session.model` 的 provider 前缀选文件（`opencode-go/deepseek-v4.1-flash` → `opencode-go.json`），没有前缀就逐个文件找；
@@ -88,6 +92,7 @@ Kettu 插件：**上下文分析器（Context Analyzer）**。在会话侧边栏
 - **用量历史从安装后开始**：Kettu 插件 API 只在轮次结束时推送 `TurnUsageSummary`，没有查询历史每轮用量的接口。插件装好之前已经聊完的轮次：真实总量、占窗口百分比、曲线、按轮次表的峰值与固定开销实测都没有数字（显示 `—`），只给基于会话记录的估算；工具输出排行仍按已有记录统计。
 - **拿不到完整 prompt**：系统提示词正文、工具 JSON schema、注入的技能/记忆原文都读不到；固定开销逐项是配置扫描估算，只有合计用实测校准。
 - **工具原始名称不总是拿得到**：如「工具归类」所述，大多数情况能按类别或标题还原出工具名，标题带参数的工具（如子代理）会合并归类。
+- **固定开销的首请求校准依赖 pi 会话日志格式与目录编码**（`~/.pi/agent/sessions/--<项目路径>/...`、jsonl 里 `usage` 字段）：pi 改格式、改了 agent 目录或项目路径编码对不上时，会退回观测轮次反推（旧会话可能偏高）；此时明细里会写明来源。
 - **只写了 pi 适配器**：非 pi 会话目前只显示用量与工具统计，并明确提示只适配 pi；其他 harness 以后逐个加适配器。
 - **读取上限**：每页最多 20 轮、最多 20 页（约 400 轮）；按轮次表只列最近 200 轮；工具输出只取字符数，不读全文。
 - **AGENTS.md 与技能是扫描估算**：模型实际收到的格式由 pi 决定，本插件按 pi 的固定模板近似，可能与真实字符数有百分之几到十几的偏差。
@@ -98,7 +103,7 @@ Kettu 插件：**上下文分析器（Context Analyzer）**。在会话侧边栏
 
 ```bash
 npm run typecheck   # npx 拉 typescript 跑 tsc --noEmit：查 sh.kettu/main.js 与 plugin.json
-npm test            # node --test test/：假 kettu 驱动 main.js，27 条
+npm test            # node --test test/：假 kettu 驱动 main.js，29 条
 ```
 
 **插件目录里别装 `node_modules`**：Kettu 装「从文件夹」的插件会遍历整个目录，遇到任何符号链接就拒装
