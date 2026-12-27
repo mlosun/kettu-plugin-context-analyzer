@@ -16,6 +16,7 @@
 - **模型窗口自动查**：读 pi 安装目录里 pi-ai 自带的模型数据（`providers/data/<provider>.json` 的 `contextWindow`），
   按 provider 前缀选文件、模型 id 匹配；Kettu 受保护路径里的 `models-store.json` / `settings.json` / 全局 `mcp.json` 不读，读不到时窗口显示 `—`。
 - 换算口径：中文 1 字 ≈ 0.65 token，英文/数字/符号 3.8 字符 ≈ 1 token；工具输出只有字符数，按 3.8 字符 ≈ 1 token。
+- Token 数字按大小换中文单位：小于 1 万写实际数字，1 万–100 万写「万」，100 万–1 亿写「百万」，1 亿起写「亿」；带单位保留两位小数。
 - 权限：`sessions.summary`、`sessions.content`、`usage.read`、`files.read`、`files.anywhere`、`projects.paths`；事件 `session.turnEnded`；
   无设置项、不联网、只读文件。
 - 已知限制：用量历史从插件装好后开始（老会话无真实数字，仅估算）；窗口账只适配 pi；固定开销逐项为扫描估算；拿不到完整 prompt 与工具 schema。

@@ -272,6 +272,19 @@ test('estimateTokens：中英文分开折算', () => {
   assert.equal(fmtPct(0.12345), '12.3%')
 })
 
+test('fmtTokens：小于 1 万用实际数字，再按万 / 百万 / 亿保留两位小数', () => {
+  const { fmtTokens } = loadPlugin().plugin.__internals
+  assert.equal(fmtTokens(0), '0')
+  assert.equal(fmtTokens(9999), '9,999')
+  assert.equal(fmtTokens(10000), '1.00万')
+  assert.equal(fmtTokens(42000), '4.20万')
+  assert.equal(fmtTokens(999999), '100.00万')
+  assert.equal(fmtTokens(1000000), '1.00百万')
+  assert.equal(fmtTokens(1250338), '1.25百万')
+  assert.equal(fmtTokens(100000000), '1.00亿')
+  assert.equal(fmtTokens(123456789), '1.23亿')
+})
+
 test('shortModel 与 findWindowDeep：从 pi-ai 模型数据取窗口', () => {
   const { shortModel, findWindowDeep } = loadPlugin().plugin.__internals
   assert.equal(shortModel('opencode-go/deepseek-v4.1-flash'), 'deepseek-v4.1-flash')
@@ -321,15 +334,15 @@ test('view.data：窗口口径下固定开销优先用 pi 会话首请求输入�
   const { emit, plugin } = loadPlugin({ storage, files, dirs })
   const out = await emit('view.data', viewRequest({ context: { session, project: null } }))
   const expectedFixed = 30000 - plugin.__internals.estimateTokens(firstUser)
-  assert.equal(statsOf(out)[0].value, '42,000')
-  const fixedTable = foldOf(out, 'fixed').blocks.find((b) => b.type === 'table')
-  const systemRow = fixedTable.rows.find((r) => r.id === 'fixed-system')
+  assert.equal(statsOf(out)[0].value, '4.20万')
+  const fixedList = foldOf(out, 'fixed').blocks.find((b) => b.type === 'list')
+  const systemRow = fixedList.rows.find((r) => r.id === 'fixed-system')
   const skillTokens = plugin.__internals.estimateTokens(
     '<skills>\n' + plugin.__internals.skillBlock({ name: 'demo', description: 'Demo skill for context analyzer tests', location: SKILL_PATH }) + '</skills>',
   )
-  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-total').cells.tokens, plugin.__internals.fmtInt(expectedFixed))
-  assert.equal(systemRow.cells.tokens, plugin.__internals.fmtInt(expectedFixed - skillTokens))
-  assert.ok(systemRow.cells.source.note.includes('总开销减去其他项后剩下的部分'))
+  assert.equal(fixedList.rows.find((r) => r.id === 'fixed-total').end, `${plugin.__internals.fmtTokens(expectedFixed)} token`)
+  assert.equal(systemRow.end, `${plugin.__internals.fmtTokens(expectedFixed - skillTokens)} token`)
+  assert.ok(systemRow.subtitle.includes('总开销减去其他项后剩下的部分'))
 })
 
 test('parseFrontmatter 与 skillBlock', () => {
@@ -492,13 +505,16 @@ test('view.data：没有会话时给出空状态', async () => {
 })
 
 test('view.data：费用口径默认显示最新一轮与会话汇总 + 两个折叠', async () => {
-  const { emit } = loadPlugin({ storage: defaultStorage(), files: defaultFiles(), dirs: defaultDirs() })
+  const { emit, plugin } = loadPlugin({ storage: defaultStorage(), files: defaultFiles(), dirs: defaultDirs() })
+  const M = plugin.__internals
   const out = await emit('view.data', viewRequest())
   const heading = out.blocks[0]
   assert.equal(heading.type, 'heading')
+  assert.equal(heading.level, 1)
   assert.equal(heading.text, '上下文账单')
-  assert.ok(heading.description.includes('deepseek-v4.1-flash'))
-  assert.ok(heading.description.includes('模型窗口 1,000,000 token'))
+  assert.equal(heading.icon, 'chart')
+  assert.equal(heading.description, undefined)
+  assert.deepEqual(out.scope, ['deepseek-v4.1-flash', '模型窗口 1.00百万'])
   // 口径按钮
   const tabs = blockOf(out, 'buttons')
   assert.equal(tabs.id, 'ledger-tabs')
@@ -511,37 +527,46 @@ test('view.data：费用口径默认显示最新一轮与会话汇总 + 两个�
   assert.deepEqual(h3.map((b) => b.text), ['最新一轮', '会话汇总'])
   assert.equal(h3[0].description, '第 2 轮 · 3 次请求合计')
   assert.equal(h3[1].description, '2 轮 · 4 次请求')
-  // 六条进度条：最新一轮 3 类 + 汇总 3 类
-  const progress = blocksOf(out, 'progress')
-  assert.equal(progress.length, 6)
-  assert.deepEqual(progress.slice(0, 3).map((b) => b.label), ['输入 · 缓存命中', '输入 · 缓存未命中', '输出'])
-  assert.deepEqual(progress.slice(3, 6).map((b) => b.label), ['输入 · 缓存命中', '输入 · 缓存未命中', '输出'])
-  const nums = progress.map((b) => Number(String(/· ([\d,]+) token/.exec(b.note)[1]).replace(/,/g, '')))
-  assert.deepEqual(nums, [36000, 5000, 250, 64000, 7000, 350])
-  assert.equal(progress[0].note, '87.3% · 36,000 token')
-  assert.equal(progress.slice(0, 3).reduce((s, b) => s + b.done, 0), 100)
-  assert.equal(progress.slice(3, 6).reduce((s, b) => s + b.done, 0), 100)
+  // 两张列表卡片：最新一轮 3 行 + 汇总 3 行
+  assert.equal(blocksOf(out, 'progress').length, 0)
+  const lists = blocksOf(out, 'list')
+  assert.equal(lists.length, 2)
+  assert.equal(lists[0].id, 'fee-latest')
+  assert.equal(lists[1].id, 'fee-summary')
+  assert.deepEqual(lists[0].rows.map((r) => r.title), ['输入 · 缓存命中', '输入 · 缓存未命中', '输出'])
+  assert.deepEqual(lists[1].rows.map((r) => r.title), ['输入 · 缓存命中', '输入 · 缓存未命中', '输出'])
+  const ends = lists.flatMap((l) => l.rows.map((r) => r.end))
+  assert.deepEqual(ends, [36000, 5000, 250, 64000, 7000, 350].map((v) => `${M.fmtTokens(v)} token`))
+  assert.equal(lists[0].rows[0].subtitle, '占全部 87.3%')
+  assert.equal(lists[0].rows[0].end, '3.60万 token')
+  assert.deepEqual(lists[0].rows[0].progress, { done: 36000 / 41250, total: 1, tone: 'info' })
+  assert.equal(lists[1].rows[0].subtitle, '占全部 89.7%')
   const texts = blocksOf(out, 'text').map((b) => b.text)
-  assert.ok(texts.some((t) => t.includes('合计 41,250 token · 输入 41,000 · 3 次请求 · 缓存命中率 87.8%')))
-  assert.ok(texts.some((t) => t.includes('这一轮发了 3 次请求') && t.includes('大于窗口占用的 42,000')))
-  assert.ok(texts.some((t) => t.includes('合计 71,350 token · 输入 71,000 · 缓存命中率 90.1%')))
-  // 折叠块只有两个费用附加，均收起
+  assert.ok(texts.some((t) => t.includes(`合计 ${M.fmtTokens(41250)} token`) && t.includes(`输入 ${M.fmtTokens(41000)}`) && t.includes('3 次请求') && t.includes('缓存命中率 **87.8%**')))
+  assert.ok(texts.some((t) => t.includes('这一轮发了 3 次请求') && t.includes(`大于窗口占用的 ${M.fmtTokens(42000)}`)))
+  assert.ok(texts.some((t) => t.includes(`合计 ${M.fmtTokens(71350)} token`) && t.includes('缓存命中率 **90.1%**')))
+  // 折叠块只有两个费用附加，均收起，带图标
   const folds = out.blocks.filter((b) => b.type === 'disclosure')
   assert.deepEqual(folds.map((f) => f.id), ['fee-trend', 'fee-turns'])
+  assert.deepEqual(folds.map((f) => f.icon), ['chart', 'list'])
   assert.ok(folds.every((f) => f.open === false))
-  // 走势折叠：最近一轮说明 + 堆叠图
+  // 走势折叠：紧凑小图 + 说明
   assert.equal(foldOf(out, 'fee-trend').title, '每轮 Token 用量走势')
   assert.equal(foldOf(out, 'fee-trend').note, '2 轮 · 堆叠显示')
   const trendBlocks = foldOf(out, 'fee-trend').blocks
-  assert.ok(trendBlocks[0].text.includes('最近一轮（第 2 轮）合计 41,250 token'))
-  const chart = trendBlocks.find((b) => b.type === 'chart')
+  const chart = trendBlocks[0]
+  assert.equal(chart.type, 'chart')
   assert.equal(chart.chart, 'stacked-bar')
+  assert.equal(chart.size, 'small')
+  assert.equal(chart.title, undefined)
+  assert.equal(chart.description, undefined)
   assert.deepEqual(chart.labels, ['第1轮', '第2轮'])
   assert.deepEqual(chart.series, [
     { name: '输入 · 缓存命中', values: [28000, 36000] },
     { name: '输入 · 缓存未命中', values: [2000, 5000] },
     { name: '输出', values: [100, 250] },
   ])
+  assert.ok(trendBlocks[1].text.includes(`最近一轮（第 2 轮）合计 ${M.fmtTokens(41250)} token`))
   // 历史轮次明细折叠（只读表格，无行动作；新到旧）
   const turnsFold = foldOf(out, 'fee-turns')
   assert.equal(turnsFold.title, '历史轮次 Token 用量明细')
@@ -550,11 +575,11 @@ test('view.data：费用口径默认显示最新一轮与会话汇总 + 两个�
   assert.deepEqual(feeTable.columns.map((c) => c.key), ['turn', 'hit', 'miss', 'out'])
   assert.deepEqual(feeTable.rows.map((r) => r.id), ['fee-turn-2', 'fee-turn-1'])
   assert.deepEqual(feeTable.rows[0].cells.turn, { value: '第 2 轮', note: '3 次请求' })
-  assert.deepEqual(feeTable.rows[0].cells.hit, { value: '36,000', note: '占输入 87.8%' })
+  assert.deepEqual(feeTable.rows[0].cells.hit, { value: M.fmtTokens(36000), note: '占输入 87.8%' })
   assert.equal(feeTable.rows[0].cells.miss, '5,000')
   assert.equal(feeTable.rows[0].cells.out, '250')
   assert.equal(feeTable.rows[0].actions, undefined)
-  assert.equal(feeTable.rows[1].cells.hit.value, '28,000')
+  assert.equal(feeTable.rows[1].cells.hit.value, M.fmtTokens(28000))
   // 没有窗口/工具相关折叠，也没有 stats 块
   assert.equal(blockOf(out, 'stats'), undefined)
   assert.equal(foldOf(out, 'tools-fold'), undefined)
@@ -607,53 +632,60 @@ test('view.data：窗口口径显示最新一轮 5 类构成 + 四个折叠', as
   })
   const M = plugin.__internals
   const out = await emit('view.data', viewRequest())
+  assert.deepEqual(out.scope, ['deepseek-v4.1-flash', '模型窗口 1.00百万'])
   const tabs = blockOf(out, 'buttons')
   assert.equal(tabs.actions.find((a) => a.id === 'ledger-fee').primary, undefined)
   assert.equal(tabs.actions.find((a) => a.id === 'ledger-window').primary, true)
   // 没有费用小标题
   const h3 = blocksOf(out, 'heading').filter((b) => b.level === 3)
   assert.deepEqual(h3.map((b) => b.text), ['最新一轮'])
-  assert.equal(h3[0].description, '第 2 轮 · 实测')
+  assert.equal(h3[0].description, '第 2 轮')
   // 两个数字
   const stats = statsOf(out)
   assert.equal(stats.length, 2)
   assert.equal(stats[0].label, '窗口占用')
-  assert.equal(stats[0].value, '42,000')
-  assert.equal(stats[0].note, '第 2 轮 · 实测')
+  assert.equal(stats[0].value, '4.20万')
+  assert.equal(stats[0].note, '实测')
+  assert.equal(stats[0].icon, 'database')
   assert.equal(stats[1].label, '占模型窗口')
   assert.equal(stats[1].value, '4.2%')
-  assert.equal(stats[1].note, '模型窗口 1,000,000 token')
-  // 五条构成进度条
-  const progress = blocksOf(out, 'progress')
-  assert.deepEqual(progress.map((b) => b.label), [
-    '固定开销（实测）', '历史对话（估算）', '工具输出（估算）', '本轮消息（估算）', '未知（估算）',
-  ])
-  const compTokens = progress.map((b) => Number(String(/· ([\d,]+) token/.exec(b.note)[1]).replace(/,/g, '')))
+  assert.equal(stats[1].note, '模型窗口 1.00百万 token')
+  assert.equal(stats[1].icon, 'chart')
+  // 一张列表卡片 5 行
+  assert.equal(blocksOf(out, 'progress').length, 0)
+  const list = blockOf(out, 'list')
+  assert.equal(list.id, 'window-comp')
+  assert.deepEqual(list.rows.map((r) => r.title), ['固定开销', '历史对话', '工具输出', '本轮消息', '未知'])
+  assert.deepEqual(list.rows[0].badges, [{ text: '实测', tone: 'info' }])
+  assert.deepEqual(list.rows[1].badges, [{ text: '估算', tone: 'neutral' }])
   const fixedTokens = 30000 - M.estimateTokens(USER1)
   const history = M.estimateHistoryBefore(baseTurns(), 2)
   const tools = M.estimateToolTokens(4940)
   const msg = M.estimateTokens(USER2)
-  assert.equal(compTokens[0], fixedTokens)
-  assert.equal(compTokens[1], history)
-  assert.equal(compTokens[2], tools)
-  assert.equal(compTokens[3], msg)
-  assert.equal(compTokens[4], 42000 - fixedTokens - history - tools - msg)
-  assert.equal(compTokens.reduce((a, b) => a + b, 0), 42000)
-  assert.equal(progress.reduce((s, b) => s + b.done, 0), 100)
+  const expected = [fixedTokens, history, tools, msg, 42000 - fixedTokens - history - tools - msg]
+  assert.equal(expected.reduce((a, b) => a + b, 0), 42000)
+  assert.deepEqual(list.rows.map((r) => r.end), expected.map((v) => `${M.fmtTokens(v)} token`))
+  assert.equal(list.rows[0].subtitle, `占窗口 ${M.fmtPct(fixedTokens / 42000)}`)
+  assert.equal(list.rows[0].end, `${M.fmtTokens(fixedTokens)} token`)
+  assert.deepEqual(list.rows[0].progress, { done: fixedTokens / 42000, total: 1, tone: 'neutral' })
   // 提示条
   const notice = blocksOf(out, 'notice').find((n) => n.title.startsWith('固定开销占第 1 轮窗口的'))
   assert.ok(notice)
-  assert.ok(notice.text.includes(`每轮约 ${M.fmtInt(fixedTokens)} token`))
-  // 四个窗口折叠，顺序固定，默认收起
+  assert.ok(notice.text.includes(`每轮约 ${M.fmtTokens(fixedTokens)} token`))
+  assert.ok(notice.text.includes('不随轮次变'))
+  // 四个窗口折叠，顺序固定，默认收起，带图标
   const folds = out.blocks.filter((b) => b.type === 'disclosure')
   assert.deepEqual(folds.map((f) => f.id), ['window-trend', 'window-turns', 'tools-fold', 'fixed'])
+  assert.deepEqual(folds.map((f) => f.icon), ['chart', 'list', 'tool', 'settings'])
   assert.ok(folds.every((f) => f.open === false))
-  // 走势折叠
+  // 走势折叠：小图 + 说明
   const trend = foldOf(out, 'window-trend')
   assert.equal(trend.title, '每轮窗口占用走势')
   assert.equal(trend.note, '2 轮 · 5 类堆叠')
   const chart = trend.blocks.find((b) => b.type === 'chart')
   assert.equal(chart.chart, 'stacked-bar')
+  assert.equal(chart.size, 'small')
+  assert.equal(chart.title, undefined)
   assert.deepEqual(chart.series.map((s) => s.name), ['固定开销', '历史对话', '工具输出', '本轮消息', '未知'])
   assert.equal(chart.labels.length, 2)
   assert.equal(chart.series[0].values[0], fixedTokens)
@@ -667,40 +699,47 @@ test('view.data：窗口口径显示最新一轮 5 类构成 + 四个折叠', as
   assert.deepEqual(turnTable.columns.map((c) => c.key), ['turn', 'peak', 'share'])
   assert.deepEqual(turnTable.rows.map((r) => r.id), ['win-turn-2', 'win-turn-1'])
   assert.deepEqual(turnTable.rows[0].cells.turn, { value: '第 2 轮', note: '3 次请求' })
-  assert.equal(turnTable.rows[0].cells.peak, '42,000')
+  assert.equal(turnTable.rows[0].cells.peak, M.fmtTokens(42000))
   assert.equal(turnTable.rows[0].cells.share, '4.2%')
-  assert.equal(turnTable.rows[1].cells.peak, '30,000')
+  assert.equal(turnTable.rows[1].cells.peak, M.fmtTokens(30000))
   assert.equal(turnTable.rows[1].cells.share, '3.0%')
-  // 工具输出排行
+  // 工具输出排行（列表 + 细条）
   const toolsFold = foldOf(out, 'tools-fold')
   assert.equal(toolsFold.title, '工具输出排行')
   assert.equal(toolsFold.note, '整个会话 · 1,300 token · 3 次调用')
-  const toolTable = toolsFold.blocks.find((b) => b.type === 'table')
-  assert.deepEqual(toolTable.columns.map((c) => c.key), ['tool', 'calls', 'tokens', 'share'])
-  assert.deepEqual(toolTable.rows.map((r) => r.id), ['tool-0', 'tool-1', 'tool-2'])
-  assert.equal(toolTable.rows[0].cells.tool.value, 'bash（执行命令）')
-  assert.equal(toolTable.rows[0].cells.tool.note, '最大一次 1,000 token · ls -la')
-  assert.equal(toolTable.rows[0].cells.tokens, '1,000')
-  assert.equal(toolTable.rows[1].cells.tool.note, '最大一次 200 token · read /tmp/a.ts')
-  assert.equal(toolTable.rows[2].cells.tool.note, '最大一次 100 token')
+  const toolList = toolsFold.blocks.find((b) => b.type === 'list')
+  assert.equal(toolList.id, 'tools')
+  assert.deepEqual(toolList.rows.map((r) => r.id), ['tool-0', 'tool-1', 'tool-2'])
+  assert.equal(toolList.rows[0].title, 'bash（执行命令）')
+  assert.equal(
+    toolList.rows[0].subtitle,
+    '占 76.9% · 1 次调用 · 最大一次 1,000 token · ls -la',
+  )
+  assert.equal(toolList.rows[0].end, '1,000 token')
+  assert.deepEqual(toolList.rows[0].progress, { done: 1000 / 1300, total: 1, tone: 'warning' })
+  assert.equal(
+    toolList.rows[1].subtitle,
+    '占 15.4% · 1 次调用 · 最大一次 200 token · read /tmp/a.ts',
+  )
+  assert.equal(toolList.rows[2].subtitle, '占 7.7% · 1 次调用 · 最大一次 100 token')
   assert.ok(toolsFold.blocks.some((b) => b.type === 'text' && b.text.includes('前 5 类')))
-  // 固定开销明细
+  // 固定开销明细（列表）
   const fixedFold = foldOf(out, 'fixed')
   assert.equal(fixedFold.title, '固定开销明细')
-  assert.equal(fixedFold.note, `每轮一样 · ${M.fmtInt(fixedTokens)} token`)
-  const fixedTable = fixedFold.blocks.find((b) => b.type === 'table')
-  assert.deepEqual(fixedTable.columns.map((c) => c.key), ['source', 'tokens', 'share'])
+  assert.equal(fixedFold.note, `每轮一样 · ${M.fmtTokens(fixedTokens)} token`)
+  const fixedList = fixedFold.blocks.find((b) => b.type === 'list')
+  assert.equal(fixedList.id, 'fixed-items')
   assert.deepEqual(
-    fixedTable.rows.map((r) => r.cells.source.value ?? r.cells.source),
+    fixedList.rows.map((r) => r.title),
     ['系统提示词 + 内置工具说明', 'MCP 工具说明', '技能简介', '记忆注入', '全局 AGENTS.md', '项目 AGENTS.md', '合计（按真实总量校正）'],
   )
   const skillTokens = M.estimateTokens(
     '<skills>\n' + M.skillBlock({ name: 'demo', description: 'Demo skill for context analyzer tests', location: SKILL_PATH }) + '</skills>',
   )
-  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-skills').cells.tokens, M.fmtInt(skillTokens))
-  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-system').cells.tokens, M.fmtInt(fixedTokens - skillTokens))
-  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-total').cells.tokens, M.fmtInt(fixedTokens))
-  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-total').cells.share, '100%')
+  assert.equal(fixedList.rows.find((r) => r.id === 'fixed-skills').end, `${M.fmtTokens(skillTokens)} token`)
+  assert.equal(fixedList.rows.find((r) => r.id === 'fixed-system').end, `${M.fmtTokens(fixedTokens - skillTokens)} token`)
+  assert.equal(fixedList.rows.find((r) => r.id === 'fixed-total').end, `${M.fmtTokens(fixedTokens)} token`)
+  assert.ok(fixedList.rows.find((r) => r.id === 'fixed-total').subtitle.includes('100%'))
   assert.ok(fixedFold.blocks[1].text.includes('合计实测'))
   assert.ok(fixedFold.blocks[1].text.includes('无法拆分缓存'))
   // 页脚
@@ -719,17 +758,18 @@ test('view.data：窗口口径无用量记录时仍给估算并提示', async ()
   assert.ok(notice)
   assert.ok(notice.text.includes('估算'))
   const stats = statsOf(out)
-  assert.equal(stats[0].note, '第 2 轮 · 估算')
+  assert.equal(stats[0].note, '估算（按会话记录）')
+  assert.ok(String(stats[0].value).startsWith('≈'))
   assert.ok(String(stats[1].value).startsWith('≈'))
-  const progress = blocksOf(out, 'progress')
-  assert.equal(progress[0].label, '固定开销（估算）')
+  const list = blockOf(out, 'list')
+  assert.equal(list.id, 'window-comp')
+  assert.deepEqual(list.rows[0].badges, [{ text: '估算', tone: 'neutral' }])
   const skillTokens = M.estimateTokens(
     '<skills>\n' + M.skillBlock({ name: 'demo', description: 'Demo skill for context analyzer tests', location: SKILL_PATH }) + '</skills>',
   )
   // 无实测固定开销时，固定部分取配置扫描和
-  const compTokens = progress.map((b) => Number(String(/· ([\d,]+) token/.exec(b.note)[1]).replace(/,/g, '')))
-  assert.equal(compTokens[0], skillTokens)
-  assert.equal(compTokens[4], 0)
+  assert.equal(list.rows[0].end, `${M.fmtTokens(skillTokens)} token`)
+  assert.equal(list.rows[4].end, '0 token')
   // 走势/历史是“暂无”
   const trend = foldOf(out, 'window-trend')
   assert.equal(trend.blocks[0].type, 'text')
@@ -737,9 +777,9 @@ test('view.data：窗口口径无用量记录时仍给估算并提示', async ()
   assert.equal(foldOf(out, 'window-turns').blocks[0].type, 'text')
   // 工具排行和固定明细仍可用
   assert.ok(foldOf(out, 'tools-fold'))
-  const fixedTable = foldOf(out, 'fixed').blocks.find((b) => b.type === 'table')
-  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-system').cells.tokens, '—')
-  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-total').cells.source, '合计（扫描估算）')
+  const fixedList = foldOf(out, 'fixed').blocks.find((b) => b.type === 'list')
+  assert.equal(fixedList.rows.find((r) => r.id === 'fixed-system').end, '—')
+  assert.equal(fixedList.rows.find((r) => r.id === 'fixed-total').title, '合计（扫描估算）')
   // 没有固定开销提示条
   assert.ok(!blocksOf(out, 'notice').some((n) => n.title.startsWith('固定开销占第')))
 })
@@ -803,10 +843,11 @@ test('view.data：工具输出排行超过 5 类时合并其余', async () => {
   ]
   const { emit } = loadPlugin({ storage: new Map([['ui:s1', { ledger: 'window' }]]), files: defaultFiles(), dirs: defaultDirs(), turns })
   const out = await emit('view.data', viewRequest())
-  const toolTable = foldOf(out, 'tools-fold').blocks.find((b) => b.type === 'table')
-  assert.equal(toolTable.rows.length, 6)
-  assert.equal(toolTable.rows[5].id, 'tool-rest')
-  assert.equal(toolTable.rows[5].cells.tool, '其余 5 类')
+  const toolList = foldOf(out, 'tools-fold').blocks.find((b) => b.type === 'list')
+  assert.equal(toolList.rows.length, 6)
+  assert.equal(toolList.rows[5].id, 'tool-rest')
+  assert.equal(toolList.rows[5].title, '其余 5 类')
+  assert.equal(toolList.rows[5].subtitle, '占 27.3% · 5 次调用')
 })
 
 test('view.data：技能扫描跳过 disable-model-invocation 并按名字去重', async () => {
@@ -828,16 +869,16 @@ test('view.data：技能扫描跳过 disable-model-invocation 并按名字去重
   }
   const { emit, plugin } = loadPlugin({ storage: new Map([['ui:s1', { ledger: 'window' }]]), files, dirs })
   const out = await emit('view.data', viewRequest())
-  const fixedTable = foldOf(out, 'fixed').blocks.find((b) => b.type === 'table')
-  const skillRow = fixedTable.rows.find((r) => r.id === 'fixed-skills')
-  assert.ok(skillRow.cells.source.note.includes('2 个可用技能的简介'))
+  const fixedList = foldOf(out, 'fixed').blocks.find((b) => b.type === 'list')
+  const skillRow = fixedList.rows.find((r) => r.id === 'fixed-skills')
+  assert.ok(skillRow.subtitle.includes('2 个可用技能的简介'))
   const M = plugin.__internals
   const expected =
     '<skills>\n' +
     M.skillBlock({ name: 'demo', description: 'Demo skill for context analyzer tests', location: '~/.pi/agent/skills/demo/SKILL.md' }) +
     M.skillBlock({ name: 'extra', description: 'Extra skill', location: '~/.agents/skills/extra/SKILL.md' }) +
     '</skills>'
-  assert.equal(skillRow.cells.tokens, M.fmtInt(M.estimateTokens(expected)))
+  assert.equal(skillRow.end, `${M.fmtTokens(M.estimateTokens(expected))} token`)
 })
 
 test('view.data：模型不在目录里时百分比留空、占窗口列显示 —', async () => {
@@ -862,7 +903,7 @@ test('view.data：只有用量记录里的裸模型名时也能查窗口', async
   const { emit } = loadPlugin({ storage, files: defaultFiles(), dirs: defaultDirs() })
   const out = await emit('view.data', viewRequest({ context: { session, project: null } }))
   assert.equal(statsOf(out)[1].value, '4.2%')
-  assert.equal(statsOf(out)[1].note, '模型窗口 1,000,000 token')
+  assert.equal(statsOf(out)[1].note, '模型窗口 1.00百万 token')
 })
 
 test('view.data：不读 Kettu 受保护路径（models-store/settings/全局 mcp.json）', async () => {

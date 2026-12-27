@@ -70,6 +70,21 @@ function fmtInt(n) {
 }
 
 /**
+ * Token 数字的中文单位：小于 1 万用实际数字；1 万–100 万用「万」，100 万–1 亿用「百万」，1 亿起用「亿」，
+ * 带单位时保留 2 位小数。
+ * @param {number} n
+ * @returns {string}
+ */
+function fmtTokens(n) {
+  const value = Math.round(n)
+  const abs = Math.abs(value)
+  if (abs >= 100000000) return `${(value / 100000000).toFixed(2)}亿`
+  if (abs >= 1000000) return `${(value / 1000000).toFixed(2)}百万`
+  if (abs >= 10000) return `${(value / 10000).toFixed(2)}万`
+  return fmtInt(value)
+}
+
+/**
  * @param {number} ratio 0..1
  * @param {number} [digits]
  */
@@ -1399,29 +1414,32 @@ function usageFigures(u) {
 }
 
 /**
+ * 一张列表卡片放若干条构成行：标题 + 测量口径徽标 + 占比副行 + 末尾 token 数 + 细条。
  * @param {PageBlock[]} blocks
- * @param {{ label: string, tokens: number }[]} rows
+ * @param {string} id
+ * @param {{ label: string, tokens: number, badge?: import('../index').ViewBadge }[]} rows
  * @param {number} total
  * @param {import('../index').ViewBadge['tone'][]} tones
+ * @param {string} shareLabel
  */
-function addProgressBars(blocks, rows, total, tones) {
-  let cumulative = 0
-  let previousDone = 0
-  rows.forEach((row, index) => {
-    const share = total > 0 ? row.tokens / total : 0
-    cumulative += share
-    const rounded = Math.round(Math.min(1, cumulative) * 100)
-    const done = Math.max(0, rounded - previousDone)
-    previousDone = rounded
-    blocks.push({
-      type: 'progress',
-      label: row.label,
-      note: `${fmtPct(share)} · ${fmtInt(row.tokens)} token`,
-      done,
-      total: 100,
-      tone: tones[index] ?? 'neutral',
-    })
-  })
+function addUsageList(blocks, id, rows, total, tones, shareLabel) {
+  /** @type {import('../index').ListBlock} */
+  const block = {
+    type: 'list',
+    id,
+    rows: rows.map((row, index) => {
+      const share = total > 0 ? row.tokens / total : 0
+      return {
+        id: `${id}-${index}`,
+        title: row.label,
+        badges: row.badge ? [row.badge] : undefined,
+        subtitle: `${shareLabel} ${fmtPct(share)}`,
+        end: `${fmtTokens(row.tokens)} token`,
+        progress: { done: share, total: 1, tone: tones[index] ?? 'neutral' },
+      }
+    }),
+  }
+  blocks.push(block)
 }
 
 /**
@@ -1478,11 +1496,11 @@ function makeFeeTable(list) {
         cells: {
           turn: { value: `第 ${u.n} 轮`, note: `${f.req ?? '—'} 次请求` },
           hit: {
-            value: fmtInt(f.hit),
+            value: fmtTokens(f.hit),
             note: f.input > 0 ? `占输入 ${fmtPct(f.hit / f.input)}` : '—',
           },
-          miss: fmtInt(f.miss),
-          out: fmtInt(f.out),
+          miss: fmtTokens(f.miss),
+          out: fmtTokens(f.out),
         },
       }
     }),
@@ -1507,7 +1525,7 @@ function makeWindowTurnsTable(list, windowTokens) {
         id: `win-turn-${u.n}`,
         cells: {
           turn: { value: `第 ${u.n} 轮`, note: `${u.requestCount ?? '—'} 次请求` },
-          peak: peak !== null ? fmtInt(peak) : '—',
+          peak: peak !== null ? fmtTokens(peak) : '—',
           share: peak !== null && windowTokens ? fmtPct(peak / windowTokens) : '—',
         },
       }
@@ -1593,14 +1611,17 @@ async function billData(request) {
     if (hit) windowTokens = hit.window
   }
 
-  // 标题 + 口径切换
+  // 标题 + 口径切换（模型/窗口信息由视图顶栏 scope 显示，不在正文重复）
   blocks.push({
     type: 'heading',
-    level: 2,
+    level: 1,
     text: '上下文账单',
-    description: `${model ?? '模型未知'} · ${windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '模型窗口未知'}`,
+    icon: 'chart',
   })
   blocks.push(ledgerButtonsBlock(state))
+
+  /** @type {string[]} */
+  const scope = [model ?? '模型未知', windowTokens !== null ? `模型窗口 ${fmtTokens(windowTokens)}` : '模型窗口未知']
 
   const footer = () =>
     blocks.push({
@@ -1621,7 +1642,7 @@ async function billData(request) {
         text: 'Kettu 只在每轮结束时报告用量；插件装好并跑完至少一轮后，这里才会出现费用数字。',
       })
       footer()
-      return { blocks, scope: [model ?? '模型未知', windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '模型窗口未知'] }
+      return { blocks, scope }
     }
 
     // 最新一轮
@@ -1633,8 +1654,9 @@ async function billData(request) {
       text: '最新一轮',
       description: `第 ${last.n} 轮${lf.req !== null ? ` · ${lf.req} 次请求合计` : ''}`,
     })
-    addProgressBars(
+    addUsageList(
       blocks,
+      'fee-latest',
       [
         { label: '输入 · 缓存命中', tokens: lf.hit },
         { label: '输入 · 缓存未命中', tokens: lf.miss },
@@ -1642,22 +1664,23 @@ async function billData(request) {
       ],
       lf.total,
       ['info', 'warning', 'success'],
+      '占全部',
     )
     const rate = lf.input > 0 ? fmtPct(lf.hit / lf.input) : '—'
     blocks.push({
       type: 'text',
-      text: `合计 ${fmtInt(lf.total)} token · 输入 ${fmtInt(lf.input)}${lf.req !== null ? ` · ${lf.req} 次请求` : ''} · 缓存命中率 ${rate}`,
+      text: `**合计 ${fmtTokens(lf.total)} token** · 输入 ${fmtTokens(lf.input)}${lf.req !== null ? ` · ${lf.req} 次请求` : ''} · 缓存命中率 **${rate}**`,
     })
     let lastNote = ''
     if (lf.req !== null && lf.req > 1) {
       lastNote =
-        `这一轮发了 ${lf.req} 次请求，同样的内容重复计费：输入合计 ${fmtInt(lf.input)}` +
-        (lf.peak !== null ? `，大于窗口占用的 ${fmtInt(lf.peak)}` : '') +
+        `这一轮发了 ${lf.req} 次请求，同样的内容重复计费：输入合计 ${fmtTokens(lf.input)}` +
+        (lf.peak !== null ? `，大于窗口占用的 ${fmtTokens(lf.peak)}` : '') +
         '。输出另算；缓存命中只影响价格和速度。'
     } else if (lf.req === 1) {
       lastNote =
-        `这一轮只发 1 次请求：输入 ${fmtInt(lf.input)}` +
-        (lf.peak !== null ? `，等于窗口占用 ${fmtInt(lf.peak)}` : '') +
+        `这一轮只发 1 次请求：输入 ${fmtTokens(lf.input)}` +
+        (lf.peak !== null ? `，等于窗口占用 ${fmtTokens(lf.peak)}` : '') +
         '。'
     }
     if (lastNote) blocks.push({ type: 'text', muted: true, text: lastNote })
@@ -1676,8 +1699,9 @@ async function billData(request) {
       text: '会话汇总',
       description: `${usage.length} 轮${allReq ? ` · ${sumReq} 次请求` : ''}`,
     })
-    addProgressBars(
+    addUsageList(
       blocks,
+      'fee-summary',
       [
         { label: '输入 · 缓存命中', tokens: sumHit },
         { label: '输入 · 缓存未命中', tokens: sumMiss },
@@ -1685,10 +1709,11 @@ async function billData(request) {
       ],
       sumTotal,
       ['info', 'warning', 'success'],
+      '占全部',
     )
     blocks.push({
       type: 'text',
-      text: `合计 ${fmtInt(sumTotal)} token · 输入 ${fmtInt(sumInput)} · 缓存命中率 ${sumInput > 0 ? fmtPct(sumHit / sumInput) : '—'}`,
+      text: `**合计 ${fmtTokens(sumTotal)} token** · 输入 ${fmtTokens(sumInput)} · 缓存命中率 **${sumInput > 0 ? fmtPct(sumHit / sumInput) : '—'}**`,
     })
     blocks.push({
       type: 'text',
@@ -1704,8 +1729,7 @@ async function billData(request) {
     const trendChart = {
       type: 'chart',
       chart: 'stacked-bar',
-      title: '每轮 Token 用量',
-      description: '每根柱是一轮全部请求合计；请求次数多的轮次更高',
+      size: 'small',
       labels: usage.map((u) => `第${u.n}轮`),
       series: [
         { name: '输入 · 缓存命中', values: usage.map((u) => usageFigures(u).hit) },
@@ -1718,15 +1742,15 @@ async function billData(request) {
       id: 'fee-trend',
       title: '每轮 Token 用量走势',
       note: `${usage.length} 轮 · 堆叠显示`,
+      icon: 'chart',
       open: false,
       blocks: [
+        trendChart,
         {
           type: 'text',
           muted: true,
-          text: `最近一轮（第 ${last.n} 轮）合计 ${fmtInt(lastF.total)} token · 缓存命中 ${fmtInt(lastF.hit)} · 未命中 ${fmtInt(lastF.miss)} · 输出 ${fmtInt(lastF.out)} · 缓存命中率 ${lastRate}`,
+          text: `最近一轮（第 ${last.n} 轮）合计 ${fmtTokens(lastF.total)} token · 缓存命中 ${fmtTokens(lastF.hit)} · 未命中 ${fmtTokens(lastF.miss)} · 输出 ${fmtTokens(lastF.out)} · 缓存命中率 ${lastRate}。每根柱是一轮全部请求合计，请求次数越多柱越高。`,
         },
-        trendChart,
-        { type: 'text', muted: true, text: '每根柱是一轮全部请求合计；请求次数多的轮次更高（内容重复发送）。缓存命中只影响价格和速度。' },
       ],
     })
     blocks.push({
@@ -1734,11 +1758,12 @@ async function billData(request) {
       id: 'fee-turns',
       title: '历史轮次 Token 用量明细',
       note: `${usage.length} 轮 · 默认最近 ${RECENT_TURNS_SHOWN} 轮`,
+      icon: 'list',
       open: false,
       blocks: makeFeeTurnFolds(desc),
     })
     footer()
-    return { blocks, scope: [model ?? '模型未知', windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '模型窗口未知'] }
+    return { blocks, scope }
   }
 
   // ===== 窗口占用口径 =====
@@ -1834,7 +1859,7 @@ async function billData(request) {
     type: 'heading',
     level: 3,
     text: '最新一轮',
-    description: `第 ${focus.number} 轮${totalReal !== null ? ' · 实测' : ' · 估算'}`,
+    description: `第 ${focus.number} 轮`,
   })
   const windowShare = windowTokens ? comp.total / windowTokens : null
   blocks.push({
@@ -1842,8 +1867,9 @@ async function billData(request) {
     items: [
       {
         label: '窗口占用',
-        value: fmtInt(comp.total),
-        note: totalReal !== null ? `第 ${focus.number} 轮 · 实测` : `第 ${focus.number} 轮 · 估算`,
+        value: totalReal !== null ? fmtTokens(comp.total) : `≈${fmtTokens(comp.total)}`,
+        icon: 'database',
+        note: totalReal !== null ? '实测' : '估算（按会话记录）',
       },
       {
         label: '占模型窗口',
@@ -1853,21 +1879,28 @@ async function billData(request) {
               ? fmtPct(windowShare)
               : `≈${fmtPct(windowShare)}`
             : '—',
-        note: windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '未找到模型窗口',
+        icon: 'chart',
+        note: windowTokens !== null ? `模型窗口 ${fmtTokens(windowTokens)} token` : '未找到模型窗口',
       },
     ],
   })
-  addProgressBars(
+  addUsageList(
     blocks,
+    'window-comp',
     [
-      { label: `固定开销（${fixedMeasured ? '实测' : '估算'}）`, tokens: comp.fixed },
-      { label: '历史对话（估算）', tokens: comp.history },
-      { label: '工具输出（估算）', tokens: comp.tools },
-      { label: '本轮消息（估算）', tokens: comp.message },
-      { label: '未知（估算）', tokens: comp.unknown },
+      {
+        label: '固定开销',
+        tokens: comp.fixed,
+        badge: { text: fixedMeasured ? '实测' : '估算', tone: fixedMeasured ? 'info' : 'neutral' },
+      },
+      { label: '历史对话', tokens: comp.history, badge: { text: '估算', tone: 'neutral' } },
+      { label: '工具输出', tokens: comp.tools, badge: { text: '估算', tone: 'neutral' } },
+      { label: '本轮消息', tokens: comp.message, badge: { text: '估算', tone: 'neutral' } },
+      { label: '未知', tokens: comp.unknown, badge: { text: '估算', tone: 'neutral' } },
     ],
     comp.total,
     ['neutral', 'info', 'warning', 'success', 'neutral'],
+    '占窗口',
   )
   blocks.push({
     type: 'text',
@@ -1882,7 +1915,7 @@ async function billData(request) {
         type: 'notice',
         tone: 'info',
         title: `固定开销占第 ${firstPeak.n} 轮窗口的 ${fmtPct(fixedMeasured.tokens / firstPeak.peakContextTokens)}`,
-        text: `每轮约 ${fmtInt(fixedMeasured.tokens)} token`,
+        text: `每轮约 ${fmtTokens(fixedMeasured.tokens)} token · 不随轮次变`,
       })
     }
   }
@@ -1907,8 +1940,7 @@ async function billData(request) {
     const chart = {
       type: 'chart',
       chart: 'stacked-bar',
-      title: '每轮窗口占用',
-      description: '每根柱是一轮的窗口占用，从下往上堆 5 类内容；每轮单独看，不能相加',
+      size: 'small',
       labels: recorded.map((u) => `第${u.n}轮`),
       series: [
         { name: '固定开销', values: comps.map((c) => c.fixed) },
@@ -1921,7 +1953,7 @@ async function billData(request) {
     trendBlocks.push(chart, {
       type: 'text',
       muted: true,
-      text: `每根柱是一轮的窗口占用，从下往上堆 5 类内容；每轮单独看，不能相加。固定开销每轮约 ${fmtInt(fixedBase)} token。`,
+      text: `每根柱是一轮的窗口占用，从下往上堆 5 类内容；每轮单独看，不能相加。固定开销每轮约 ${fmtTokens(fixedBase)} token。`,
     })
   }
   blocks.push({
@@ -1929,6 +1961,7 @@ async function billData(request) {
     id: 'window-trend',
     title: '每轮窗口占用走势',
     note: `${recorded.length} 轮 · 5 类堆叠`,
+    icon: 'chart',
     open: false,
     blocks: trendBlocks,
   })
@@ -1939,6 +1972,7 @@ async function billData(request) {
     id: 'window-turns',
     title: '历史轮次窗口占用',
     note: `${usage.length} 轮 · 默认最近 ${RECENT_TURNS_SHOWN} 轮`,
+    icon: 'list',
     open: false,
     blocks:
       usageDesc.length === 0
@@ -1952,100 +1986,86 @@ async function billData(request) {
   if (toolStats.groups.length === 0) {
     toolBlocks.push({ type: 'text', muted: true, text: '这个会话还没有工具调用输出。' })
   } else {
-    toolBlocks.push({ type: 'text', muted: true, text: '按输出字数粗算，前 5 类（其余合并）。' })
     const shown = toolStats.groups.slice(0, TOP_TOOL_ROWS)
     const rest = toolStats.groups.slice(TOP_TOOL_ROWS)
-    /** @type {import('../index').TableBlock} */
-    const toolTable = {
-      type: 'table',
+    /** @type {import('../index').ListBlock} */
+    const toolList = {
+      type: 'list',
       id: 'tools',
-      columns: [
-        { key: 'tool', label: '工具' },
-        { key: 'calls', label: '调用', align: 'end' },
-        { key: 'tokens', label: '约 token', align: 'end' },
-        { key: 'share', label: '占比', align: 'end' },
-      ],
       rows: shown.map((group, index) => {
         const maxTokens = estimateToolTokens(group.topChars)
         const maxNote =
           group.topTitle && group.topTitle.trim() !== group.label
-            ? `最大一次 ${fmtInt(maxTokens)} token · ${truncate(group.topTitle, 40)}`
-            : `最大一次 ${fmtInt(maxTokens)} token`
+            ? `最大一次 ${fmtTokens(maxTokens)} token · ${truncate(group.topTitle, 28)}`
+            : `最大一次 ${fmtTokens(maxTokens)} token`
         return {
           id: `tool-${index}`,
-          cells: {
-            tool: { value: group.label, note: maxNote },
-            calls: fmtInt(group.calls),
-            tokens: fmtInt(group.tokens),
-            share: fmtPct(group.share),
-          },
+          title: group.label,
+          subtitle: `占 ${fmtPct(group.share)} · ${fmtInt(group.calls)} 次调用 · ${maxNote}`,
+          end: `${fmtTokens(group.tokens)} token`,
+          progress: { done: group.share, total: 1, tone: 'warning' },
         }
       }),
     }
     if (rest.length > 0) {
       const restChars = rest.reduce((sum, g) => sum + g.chars, 0)
       const restCalls = rest.reduce((sum, g) => sum + g.calls, 0)
-      toolTable.rows.push({
+      const restShare = toolStats.totalChars > 0 ? restChars / toolStats.totalChars : 0
+      toolList.rows.push({
         id: 'tool-rest',
-        cells: {
-          tool: `其余 ${rest.length} 类`,
-          calls: fmtInt(restCalls),
-          tokens: fmtInt(estimateToolTokens(restChars)),
-          share: fmtPct(toolStats.totalChars > 0 ? restChars / toolStats.totalChars : 0),
-        },
+        title: `其余 ${rest.length} 类`,
+        subtitle: `占 ${fmtPct(restShare)} · ${fmtInt(restCalls)} 次调用`,
+        end: `${fmtTokens(estimateToolTokens(restChars))} token`,
+        progress: { done: restShare, total: 1, tone: 'neutral' },
       })
     }
-    toolBlocks.push(toolTable)
+    toolBlocks.push(toolList)
+    toolBlocks.push({ type: 'text', muted: true, text: '按输出字数粗算；列出前 5 类，其余合并。' })
   }
   blocks.push({
     type: 'disclosure',
     id: 'tools-fold',
     title: '工具输出排行',
-    note: `整个会话 · ${fmtInt(toolStats.totalTokens)} token · ${toolStats.groups.reduce((sum, g) => sum + g.calls, 0)} 次调用`,
+    note: `整个会话 · ${fmtTokens(toolStats.totalTokens)} token · ${toolStats.groups.reduce((sum, g) => sum + g.calls, 0)} 次调用`,
+    icon: 'tool',
     open: false,
     blocks: toolBlocks,
   })
 
   if (scan.supported) {
-    /** @type {import('../index').TableBlock} */
-    const fixedTable = {
-      type: 'table',
+    /** @type {import('../index').ListBlock} */
+    const fixedList = {
+      type: 'list',
       id: 'fixed-items',
-      columns: [
-        { key: 'source', label: '来源' },
-        { key: 'tokens', label: '约 token', align: 'end' },
-        { key: 'share', label: '占比', align: 'end' },
-      ],
       rows: fixedItems.map((item) => {
-        const shareValue = item.tokens !== null && fixedBase > 0 ? fmtPct(item.tokens / fixedBase) : '—'
-        const tokensValue = item.tokens !== null ? fmtInt(item.tokens) : '—'
-        const sourceNote = [item.note, shortPath(item.path, 56)].filter(Boolean).join(' · ')
+        const share = item.tokens !== null && fixedBase > 0 ? item.tokens / fixedBase : 0
+        const detail = [item.note, shortPath(item.path, 56)].filter(Boolean).join(' · ')
         return {
           id: `fixed-${item.key}`,
-          cells: {
-            source: { value: item.label, note: truncate(sourceNote, 130) },
-            tokens: tokensValue,
-            share: shareValue,
-          },
+          title: item.label,
+          subtitle: `${item.tokens !== null ? `占 ${fmtPct(share)}` : '占比 —'}${detail ? ` · ${truncate(detail, 120)}` : ''}`,
+          end: item.tokens !== null ? `${fmtTokens(item.tokens)} token` : '—',
+          progress:
+            item.tokens !== null ? { done: share, total: 1, tone: item.key === 'system' ? 'info' : 'neutral' } : undefined,
         }
       }),
     }
-    fixedTable.rows.push({
+    fixedList.rows.push({
       id: 'fixed-total',
-      cells: {
-        source: fixedMeasured !== null ? '合计（按真实总量校正）' : '合计（扫描估算）',
-        tokens: fmtInt(fixedBase),
-        share: fixedBase > 0 ? '100%' : '—',
-      },
+      title: fixedMeasured !== null ? '合计（按真实总量校正）' : '合计（扫描估算）',
+      subtitle: fixedBase > 0 ? '占 100%' : '—',
+      end: `${fmtTokens(fixedBase)} token`,
+      progress: fixedBase > 0 ? { done: 1, total: 1, tone: 'info' } : undefined,
     })
     blocks.push({
       type: 'disclosure',
       id: 'fixed',
       title: '固定开销明细',
-      note: `每轮一样 · ${fmtInt(fixedBase)} token`,
+      note: `每轮一样 · ${fmtTokens(fixedBase)} token`,
+      icon: 'settings',
       open: false,
       blocks: [
-        fixedTable,
+        fixedList,
         {
           type: 'text',
           muted: true,
@@ -2059,7 +2079,7 @@ async function billData(request) {
   footer()
   return {
     blocks,
-    scope: [model ?? '模型未知', windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '模型窗口未知'],
+    scope,
   }
 }
 
@@ -2118,6 +2138,7 @@ exports.__internals = {
   toolTokensOf,
   biggestSourceOfTurn,
   fmtInt,
+  fmtTokens,
   fmtPct,
   billData,
   recordTurnUsage,
