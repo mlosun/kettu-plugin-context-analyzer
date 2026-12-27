@@ -54,8 +54,8 @@
             "en": "Context Analyzer"
           },
           "description": {
-            "zh-CN": "当前会话的上下文账单：顶部数字、四段构成、固定开销明细、工具排行与增长曲线",
-            "en": "This session's context bill: headline numbers, four-part composition, fixed-overhead details, tool ranking and growth"
+            "zh-CN": "当前会话的两本账：费用（Token 用量）与窗口占用（上下文构成）",
+            "en": "This session's two ledgers: token costs and context-window composition"
           },
           "icon": "chart",
           "pane": true
@@ -67,12 +67,12 @@
     "zh-CN": {
       "title": "上下文分析器",
       "description": "非官方插件：给会话做一份上下文账单，看每轮上下文花在哪。",
-      "about": "在会话侧边栏查看当前会话的上下文账单：本轮上下文总量与占模型窗口百分比、固定开销明细（系统提示词与内置工具、技能简介、记忆注入、AGENTS.md 等）、四段构成、工具输出排行、最大单次输出与上下文增长曲线。只读，不联网；数据来自 Kettu 每轮用量事件与会话记录估算。"
+      "about": "在会话侧边栏查看当前会话的两本账：费用（每轮与汇总的缓存命中、未命中、输出 Token）与窗口占用（最新一轮五类构成：固定开销、历史对话、工具输出、本轮消息、未知；固定开销实测与明细、每轮走势、工具输出排行）。只读，不联网；数据来自 Kettu 每轮用量事件与会话记录估算。"
     },
     "en": {
       "title": "Context Analyzer",
       "description": "Unofficial plugin: a context bill for a session's context.",
-      "about": "A context bill in the session side panel: this turn's context size and share of the model window, fixed overhead breakdown, four-part composition, tool-output ranking, largest single outputs and context growth. Read-only, no network."
+      "about": "A session side-panel view with two ledgers: token costs (cache hit, cache miss and output tokens per turn and for the whole session) and context-window use (this turn's five parts: fixed overhead, history, tool output, current message, unknown; fixed-overhead measurement and breakdown, per-turn charts and tool-output ranking). Read-only, no network; numbers come from Kettu's per-turn usage events and session-content estimates."
     }
   }
 }

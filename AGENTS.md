@@ -37,7 +37,7 @@ npm run typecheck
 - 固定开销必须「合计实测 + 逐项扫描估算」：合计优先取当前会话 pi 会话日志里**首请求输入**（`input+cacheRead+cacheWrite`）减首条用户消息估算；
   找不到 pi 日志才退回「最早一个 `requestCount === 1` 的轮次反推；没有就取最早一轮减全部内容并标近似」（会话中途装插件时历史估算会偏低、反推偏高）；
   系统提示词一项永远是残差（实测合计 − 其余分项）。
-- 固定开销扫描只适配 pi（`agent === 'pi'` 或 `pi~*`），非 pi 会话只给用量与工具统计并提示只适配 pi；不要偷偷扫 pi 配置。
+- 固定开销扫描只适配 pi（`agent === 'pi'` 或 `pi~*`）；非 pi 会话费用账照常显示用量，窗口账不给模型窗口与固定开销明细并提示只适配 pi；不要偷偷扫 pi 配置。
 - 技能扫描按一级目录（`<技能名>/SKILL.md`）读前 8KB 的 frontmatter，跳过 `disable-model-invocation: true`，按名字去重（先到先得）；
   目录顺序与 pi 尽量一致：`~/.pi/agent/skills`、`~/.agents/skills`、`~/.skills-manager/skills`（软链接兜底）、
   `~/.pi/agent/pi-hermes-memory/skills`、`~/.pi/agent/npm/package.json` 的 dependencies 对应包 `skills/`。先按技能文件夹名去重再读，
@@ -45,14 +45,15 @@ npm run typecheck
 - 文件读取只走 `files.read` / `files.list`；`files.anywhere` 只用来读 `~/.pi` 下的配置、模型数据、技能文件、当前会话的 pi 会话日志开头，
   以及项目上级目录的 `AGENTS.md`。不要读 `auth.json` 等密钥文件，不要把文件内容整段带进页面（只留估算数字、路径与截断说明）；
   pi 会话日志只解析首条用户消息与首个 assistant 请求的 usage，用来算固定开销，不展示不写入 storage。
-- 范围切换状态存 `storage` 的 `ui:<sessionId>`（`latest` / `turn` / `all`），按钮与轮次表行动作写状态后返回 `undefined` 自动重画；
-  不要用 `open` 切同一视图。
-- 固定开销标「每轮一样 · 不随范围变」；工具排行、最大单次输出、曲线、按轮次表标「整个会话 · 不随范围变」。
-  只有顶部数字与四段构成随范围变。
-- 页面分层固定：上面展开看结论（数字、四段构成条、工具排行 Top 5、曲线、最多 3 条提示），明细全部折叠放最下面，
-  顺序为「固定开销明细 → 最大的单次输出 Top 6 → 按轮次表」；不再有构成明细表；曲线不画模型窗口线（1M 线会压平曲线）；
-  按轮次表默认只列最近 5 轮，更早的放二层折叠。改这些结构要同时改 demo 与测试。
-- 会话轮次读取最多 20 页 × 20 轮，按轮次表最多 200 行；改上限同时改 `docs/design.md` 与 README 的已知限制。
+- 口径切换状态存 `storage` 的 `ui:<sessionId>`（`fee` 默认 / `window`），按钮 `ledger-fee` / `ledger-window` 写状态后返回 `undefined` 自动重画；
+  不要用 `open` 切同一视图。没有范围选择、没有轮次点选，历史轮次表都是只读折叠。
+- 两本账固定：**费用**（三类实测可相加：缓存命中 = `cacheReadTokens`、缓存未命中 = `inputTokens + cacheWriteTokens`、输出 = `outputTokens`；
+  主面板 = 最新一轮 + 会话汇总；折叠 = 每轮 Token 用量走势 + 历史轮次 Token 用量明细）；**窗口占用**（每轮快照不可相加，只显示最新一轮；
+  五类构成 = 固定开销(实测/估算) / 历史对话 / 工具输出 / 本轮消息 / 未知，不按比例放大，未知 = 窗口占用 − 已知四项；
+  折叠顺序 = 每轮窗口占用走势 → 历史轮次窗口占用 → 工具输出排行 → 固定开销明细）。
+- 标注：固定开销 `（实测）` / `（估算）` 与「每轮一样」，工具排行与走势/历史按各自口径标「整个会话」或轮数；没有用量记录时明确标估算、
+  占窗口百分比带 `≈`。走势图不画模型窗口线（1M 线会压平曲线）；历史轮次默认最近 5 轮，更早的放二层折叠。改这些结构要同时改文档与测试。
+- 会话轮次读取最多 20 页 × 20 轮（约 400 轮），走势图只画最近 30 轮；改上限同时改 `docs/design.md` 与 README 的已知限制。
 - `0.1.0` 只有侧边栏 `pane` 视图；`0.2.0` 才加 `page: true` 完整页面，复用同一份 `billData()`，不要提前加。
 - 新增视图 / 权限 / 事件同步改 `plugin.json`、README、`docs/design.md`；`npm run typecheck` 会检查清单结构。
 - 版本发布前用 Kettu 的 `marketplace_check` 检查本目录；`README.md`、`CHANGELOG.md` 与 `plugin.json` 版本号保持一致。

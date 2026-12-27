@@ -104,10 +104,10 @@ function usageRaw(overrides = {}) {
         durationMs: 1200,
         requestCount: 1,
         peakContextTokens: 30000,
-        inputTokens: 100,
-        outputTokens: 50,
+        inputTokens: 2000,
+        outputTokens: 100,
         reasoningTokens: 0,
-        cacheReadTokens: 0,
+        cacheReadTokens: 28000,
         cacheWriteTokens: 0,
         estUsd: 0.01,
       },
@@ -119,10 +119,10 @@ function usageRaw(overrides = {}) {
         durationMs: 2400,
         requestCount: 3,
         peakContextTokens: 42000,
-        inputTokens: 200,
-        outputTokens: 100,
+        inputTokens: 5000,
+        outputTokens: 250,
         reasoningTokens: 0,
-        cacheReadTokens: 0,
+        cacheReadTokens: 36000,
         cacheWriteTokens: 0,
         estUsd: 0.02,
       },
@@ -303,7 +303,7 @@ test('parsePiSessionPrefix / piSessionDirFor：取首请求输入与首条用户
   assert.equal(parsePiSessionPrefix('{"type":"message","message":{"role":"user","content":"x"}}'), null)
 })
 
-test('view.data：固定开销优先用 pi 会话首请求输入反推', async () => {
+test('view.data：窗口口径下固定开销优先用 pi 会话首请求输入反推', async () => {
   const session = { ...SESSION, id: 's-log', title: '测试日志会话', projectPath: '/tmp/proj2', projectKey: null, createdAt: Date.parse('2026-12-26T16:00:00Z') }
   const dir = '~/.pi/agent/sessions/--tmp-proj2--'
   const file = `${dir}/2026-12-26T16-05-00-000Z_abcdef.jsonl`
@@ -317,19 +317,19 @@ test('view.data：固定开销优先用 pi 会话首请求输入反推', async (
     .join('\n')
   const files = { ...defaultFiles(), [file]: log }
   const dirs = { ...defaultDirs(), [dir]: [{ path: '2026-12-26T16-05-00-000Z_abcdef.jsonl', kind: 'file' }] }
-  const { emit, plugin } = loadPlugin({ storage: defaultStorage(), files, dirs })
+  const storage = new Map([['usage:s-log', usageRaw()], ['ui:s-log', { ledger: 'window' }]])
+  const { emit, plugin } = loadPlugin({ storage, files, dirs })
   const out = await emit('view.data', viewRequest({ context: { session, project: null } }))
   const expectedFixed = 30000 - plugin.__internals.estimateTokens(firstUser)
-  const stats = statsOf(out)
-  assert.equal(stats[2].value, plugin.__internals.fmtInt(expectedFixed))
+  assert.equal(statsOf(out)[0].value, '42,000')
   const fixedTable = foldOf(out, 'fixed').blocks.find((b) => b.type === 'table')
   const systemRow = fixedTable.rows.find((r) => r.id === 'fixed-system')
   const skillTokens = plugin.__internals.estimateTokens(
     '<skills>\n' + plugin.__internals.skillBlock({ name: 'demo', description: 'Demo skill for context analyzer tests', location: SKILL_PATH }) + '</skills>',
   )
+  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-total').cells.tokens, plugin.__internals.fmtInt(expectedFixed))
   assert.equal(systemRow.cells.tokens, plugin.__internals.fmtInt(expectedFixed - skillTokens))
-  assert.ok(systemRow.cells.source.note.includes('pi 会话首请求输入'))
-  assert.ok(foldOf(out, 'fixed').blocks[1].text.includes('pi 会话首请求输入'))
+  assert.ok(systemRow.cells.source.note.includes('总开销减去其他项后剩下的部分'))
 })
 
 test('parseFrontmatter 与 skillBlock', () => {
@@ -476,6 +476,14 @@ test('session.turnEnded：没有 usage 字段的事件不影响 storage', async 
 
 // ---------- 页面 ----------
 
+test('parseUiState：默认费用，可切窗口占用', () => {
+  const { parseUiState } = loadPlugin().plugin.__internals
+  assert.deepEqual(parseUiState(null), { ledger: 'fee' })
+  assert.deepEqual(parseUiState({ mode: 'all', turn: 3 }), { ledger: 'fee' })
+  assert.deepEqual(parseUiState({ ledger: 'window' }), { ledger: 'window' })
+  assert.deepEqual(parseUiState({ ledger: 'nope' }), { ledger: 'fee' })
+})
+
 test('view.data：没有会话时给出空状态', async () => {
   const { emit } = loadPlugin()
   const out = await emit('view.data', { view: 'bill', params: {}, locale: 'zh-CN' })
@@ -483,262 +491,302 @@ test('view.data：没有会话时给出空状态', async () => {
   assert.equal(out.blocks[0].title, '在会话侧边栏里打开')
 })
 
-test('view.data：会话没有对话时给出空状态', async () => {
-  const { emit } = loadPlugin({ turns: [] })
+test('view.data：费用口径默认显示最新一轮与会话汇总 + 两个折叠', async () => {
+  const { emit } = loadPlugin({ storage: defaultStorage(), files: defaultFiles(), dirs: defaultDirs() })
   const out = await emit('view.data', viewRequest())
-  assert.equal(out.blocks[0].type, 'heading')
-  assert.equal(out.blocks[0].text, '上下文账单')
-  assert.equal(out.blocks[1].type, 'empty')
-  assert.equal(out.blocks[1].title, '这个会话还没有对话')
+  const heading = out.blocks[0]
+  assert.equal(heading.type, 'heading')
+  assert.equal(heading.text, '上下文账单')
+  assert.ok(heading.description.includes('deepseek-v4.1-flash'))
+  assert.ok(heading.description.includes('模型窗口 1,000,000 token'))
+  // 口径按钮
+  const tabs = blockOf(out, 'buttons')
+  assert.equal(tabs.id, 'ledger-tabs')
+  assert.deepEqual(tabs.actions.map((a) => [a.id, a.label, a.primary ?? false]), [
+    ['ledger-fee', '费用', true],
+    ['ledger-window', '窗口占用', false],
+  ])
+  // 两个小标题：最新一轮、会话汇总
+  const h3 = blocksOf(out, 'heading').filter((b) => b.level === 3)
+  assert.deepEqual(h3.map((b) => b.text), ['最新一轮', '会话汇总'])
+  assert.equal(h3[0].description, '第 2 轮 · 3 次请求合计')
+  assert.equal(h3[1].description, '2 轮 · 4 次请求')
+  // 六条进度条：最新一轮 3 类 + 汇总 3 类
+  const progress = blocksOf(out, 'progress')
+  assert.equal(progress.length, 6)
+  assert.deepEqual(progress.slice(0, 3).map((b) => b.label), ['输入 · 缓存命中', '输入 · 缓存未命中', '输出'])
+  assert.deepEqual(progress.slice(3, 6).map((b) => b.label), ['输入 · 缓存命中', '输入 · 缓存未命中', '输出'])
+  const nums = progress.map((b) => Number(String(/· ([\d,]+) token/.exec(b.note)[1]).replace(/,/g, '')))
+  assert.deepEqual(nums, [36000, 5000, 250, 64000, 7000, 350])
+  assert.equal(progress[0].note, '87.3% · 36,000 token')
+  assert.equal(progress.slice(0, 3).reduce((s, b) => s + b.done, 0), 100)
+  assert.equal(progress.slice(3, 6).reduce((s, b) => s + b.done, 0), 100)
+  const texts = blocksOf(out, 'text').map((b) => b.text)
+  assert.ok(texts.some((t) => t.includes('合计 41,250 token · 输入 41,000 · 3 次请求 · 缓存命中率 87.8%')))
+  assert.ok(texts.some((t) => t.includes('这一轮发了 3 次请求') && t.includes('大于窗口占用的 42,000')))
+  assert.ok(texts.some((t) => t.includes('合计 71,350 token · 输入 71,000 · 缓存命中率 90.1%')))
+  // 折叠块只有两个费用附加，均收起
+  const folds = out.blocks.filter((b) => b.type === 'disclosure')
+  assert.deepEqual(folds.map((f) => f.id), ['fee-trend', 'fee-turns'])
+  assert.ok(folds.every((f) => f.open === false))
+  // 走势折叠：最近一轮说明 + 堆叠图
+  assert.equal(foldOf(out, 'fee-trend').title, '每轮 Token 用量走势')
+  assert.equal(foldOf(out, 'fee-trend').note, '2 轮 · 堆叠显示')
+  const trendBlocks = foldOf(out, 'fee-trend').blocks
+  assert.ok(trendBlocks[0].text.includes('最近一轮（第 2 轮）合计 41,250 token'))
+  const chart = trendBlocks.find((b) => b.type === 'chart')
+  assert.equal(chart.chart, 'stacked-bar')
+  assert.deepEqual(chart.labels, ['第1轮', '第2轮'])
+  assert.deepEqual(chart.series, [
+    { name: '输入 · 缓存命中', values: [28000, 36000] },
+    { name: '输入 · 缓存未命中', values: [2000, 5000] },
+    { name: '输出', values: [100, 250] },
+  ])
+  // 历史轮次明细折叠（只读表格，无行动作；新到旧）
+  const turnsFold = foldOf(out, 'fee-turns')
+  assert.equal(turnsFold.title, '历史轮次 Token 用量明细')
+  assert.equal(turnsFold.note, '2 轮 · 默认最近 5 轮')
+  const feeTable = turnsFold.blocks.find((b) => b.type === 'table')
+  assert.deepEqual(feeTable.columns.map((c) => c.key), ['turn', 'hit', 'miss', 'out'])
+  assert.deepEqual(feeTable.rows.map((r) => r.id), ['fee-turn-2', 'fee-turn-1'])
+  assert.deepEqual(feeTable.rows[0].cells.turn, { value: '第 2 轮', note: '3 次请求' })
+  assert.deepEqual(feeTable.rows[0].cells.hit, { value: '36,000', note: '占输入 87.8%' })
+  assert.equal(feeTable.rows[0].cells.miss, '5,000')
+  assert.equal(feeTable.rows[0].cells.out, '250')
+  assert.equal(feeTable.rows[0].actions, undefined)
+  assert.equal(feeTable.rows[1].cells.hit.value, '28,000')
+  // 没有窗口/工具相关折叠，也没有 stats 块
+  assert.equal(blockOf(out, 'stats'), undefined)
+  assert.equal(foldOf(out, 'tools-fold'), undefined)
+  // 页脚
+  const footer = out.blocks[out.blocks.length - 1]
+  assert.ok(footer.text.includes('0.65'))
+  assert.ok(footer.text.includes('3.8'))
 })
 
-test('view.data：读取失败时给出错误提示与重试', async () => {
-  const { emit } = loadPlugin({ sessionReadError: '磁盘错误' })
+test('view.data：费用口径无用量记录时给出提示', async () => {
+  const { emit } = loadPlugin({ storage: new Map(), files: defaultFiles(), dirs: defaultDirs() })
   const out = await emit('view.data', viewRequest())
-  const notice = blockOf(out, 'notice')
-  assert.equal(notice.tone, 'danger')
-  assert.equal(notice.title, '读不到会话记录')
-  assert.ok(notice.text.includes('磁盘错误'))
-  assert.deepEqual(out.actions, [{ id: 'retry', label: '重试', icon: 'reload', primary: true }])
+  const notice = blocksOf(out, 'notice').find((n) => n.title === '还没有用量记录')
+  assert.ok(notice)
+  assert.equal(notice.tone, 'warning')
+  assert.equal(blockOf(out, 'buttons').id, 'ledger-tabs')
+  assert.equal(blockOf(out, 'stats'), undefined)
+  assert.equal(foldOf(out, 'fee-trend'), undefined)
 })
 
-test('view.data：完整账单（最新一轮）', async () => {
-  const { plugin, emit, state } = loadPlugin({
-    storage: defaultStorage(),
+test('view.data：费用历史超过 5 轮时放进二层折叠', async () => {
+  const turns = Array.from({ length: 7 }, (_, i) => ({
+    n: i + 1, at: i, model: 'deepseek-v4.1-flash', outcome: 'completed', durationMs: 1,
+    requestCount: 1, peakContextTokens: 30000 + i * 1000,
+    inputTokens: 1000, outputTokens: 100 + i, reasoningTokens: 0,
+    cacheReadTokens: 5000 + i * 100, cacheWriteTokens: 0, estUsd: 0,
+  }))
+  const { emit } = loadPlugin({ storage: defaultStorage({ v: 1, turns }), files: defaultFiles(), dirs: defaultDirs() })
+  const out = await emit('view.data', viewRequest())
+  const fold = foldOf(out, 'fee-turns')
+  assert.ok(fold)
+  assert.equal(fold.note, '7 轮 · 默认最近 5 轮')
+  const recent = fold.blocks.find((b) => b.type === 'table')
+  assert.equal(recent.rows.length, 5)
+  const more = fold.blocks.find((b) => b.type === 'disclosure')
+  assert.equal(more.id, 'fee-turns-all')
+  assert.equal(more.title, '展开全部 7 轮')
+  assert.equal(more.note, '其余 2 轮')
+  assert.equal(more.blocks[0].rows.length, 2)
+})
+
+test('view.data：窗口口径显示最新一轮 5 类构成 + 四个折叠', async () => {
+  const { emit, plugin } = loadPlugin({
+    storage: new Map([
+      ['usage:s1', usageRaw()],
+      ['ui:s1', { ledger: 'window' }],
+    ]),
     files: defaultFiles(),
     dirs: defaultDirs(),
   })
   const M = plugin.__internals
   const out = await emit('view.data', viewRequest())
-
-  // 标题与范围按钮
-  const heading = out.blocks[0]
-  assert.equal(heading.type, 'heading')
-  assert.equal(heading.text, '上下文账单')
-  assert.ok(heading.description.includes('最新一次 · 第 2 轮'))
-  assert.ok(heading.description.includes('pi'))
-  assert.ok(heading.description.includes('deepseek-v4.1-flash'))
-  assert.ok(heading.description.includes('窗口 1,000,000 token'))
-  const buttons = out.blocks[1]
-  assert.equal(buttons.type, 'buttons')
-  assert.deepEqual(buttons.actions.map((a) => [a.id, a.label, a.primary ?? false]), [
-    ['range-latest', '最新一次', true],
-    ['range-turn', '按轮次', false],
-    ['range-all', '整个会话', false],
-  ])
-  assert.deepEqual(out.scope, ['deepseek-v4.1-flash', '窗口 1,000,000 token'])
-
-  // 顶部四个数字
+  const tabs = blockOf(out, 'buttons')
+  assert.equal(tabs.actions.find((a) => a.id === 'ledger-fee').primary, undefined)
+  assert.equal(tabs.actions.find((a) => a.id === 'ledger-window').primary, true)
+  // 没有费用小标题
+  const h3 = blocksOf(out, 'heading').filter((b) => b.level === 3)
+  assert.deepEqual(h3.map((b) => b.text), ['最新一轮'])
+  assert.equal(h3[0].description, '第 2 轮 · 实测')
+  // 两个数字
   const stats = statsOf(out)
-  assert.equal(stats.length, 4)
-  assert.deepEqual(stats.map((s) => s.label), ['本轮上下文', '占模型窗口', '固定开销', '工具输出占比'])
+  assert.equal(stats.length, 2)
+  assert.equal(stats[0].label, '窗口占用')
   assert.equal(stats[0].value, '42,000')
-  assert.equal(stats[0].note, '实测 · 第 2 轮')
+  assert.equal(stats[0].note, '第 2 轮 · 实测')
+  assert.equal(stats[1].label, '占模型窗口')
   assert.equal(stats[1].value, '4.2%')
-  assert.equal(stats[1].note, '窗口 1,000,000 token')
-  const fixedTokens = 30000 - M.estimateTokens(USER1)
-  assert.equal(stats[2].value, M.fmtInt(fixedTokens))
-  assert.ok(stats[2].note.includes('每轮都带'))
-  assert.ok(!stats[2].note.includes('估算'))
-
-  // 四段构成：只保留进度条（不再有构成明细表）
+  assert.equal(stats[1].note, '模型窗口 1,000,000 token')
+  // 五条构成进度条
   const progress = blocksOf(out, 'progress')
-  assert.equal(progress.length, 4)
   assert.deepEqual(progress.map((b) => b.label), [
-    '固定开销（实测）',
-    '历史对话（估算）',
-    '工具输出（估算）',
-    '本轮消息（估算）',
+    '固定开销（实测）', '历史对话（估算）', '工具输出（估算）', '本轮消息（估算）', '未知（估算）',
   ])
-  const compositionTokens = progress.map((b) => Number(/约 ([\d,]+) token/.exec(b.note)[1].replace(/,/g, '')))
-  assert.equal(compositionTokens[0], fixedTokens)
-  assert.equal(compositionTokens.reduce((a, b) => a + b, 0), 42000)
-  assert.equal(progress.reduce((sum, b) => sum + b.done, 0), 100)
-  // 工具输出：本轮 1300 token，按实测校准后应大于 1300
-  assert.ok(compositionTokens[2] > 1300)
-  assert.ok(!out.blocks.some((b) => b.type === 'table' && b.id === 'composition'))
-
-  // 固定开销明细（底部第一个折叠）
-  const disclosure = foldOf(out, 'fixed')
-  assert.ok(disclosure)
-  assert.equal(disclosure.title, '固定开销明细')
-  assert.equal(disclosure.open, false)
-  assert.ok(disclosure.note.includes('每轮一样'))
-  assert.ok(disclosure.note.includes('不随范围变'))
-  assert.equal(disclosure.note.includes(M.fmtInt(fixedTokens)), true)
-  const fixedTable = disclosure.blocks.find((b) => b.type === 'table')
+  const compTokens = progress.map((b) => Number(String(/· ([\d,]+) token/.exec(b.note)[1]).replace(/,/g, '')))
+  const fixedTokens = 30000 - M.estimateTokens(USER1)
+  const history = M.estimateHistoryBefore(baseTurns(), 2)
+  const tools = M.estimateToolTokens(4940)
+  const msg = M.estimateTokens(USER2)
+  assert.equal(compTokens[0], fixedTokens)
+  assert.equal(compTokens[1], history)
+  assert.equal(compTokens[2], tools)
+  assert.equal(compTokens[3], msg)
+  assert.equal(compTokens[4], 42000 - fixedTokens - history - tools - msg)
+  assert.equal(compTokens.reduce((a, b) => a + b, 0), 42000)
+  assert.equal(progress.reduce((s, b) => s + b.done, 0), 100)
+  // 提示条
+  const notice = blocksOf(out, 'notice').find((n) => n.title.startsWith('固定开销占第 1 轮窗口的'))
+  assert.ok(notice)
+  assert.ok(notice.text.includes(`每轮约 ${M.fmtInt(fixedTokens)} token`))
+  // 四个窗口折叠，顺序固定，默认收起
+  const folds = out.blocks.filter((b) => b.type === 'disclosure')
+  assert.deepEqual(folds.map((f) => f.id), ['window-trend', 'window-turns', 'tools-fold', 'fixed'])
+  assert.ok(folds.every((f) => f.open === false))
+  // 走势折叠
+  const trend = foldOf(out, 'window-trend')
+  assert.equal(trend.title, '每轮窗口占用走势')
+  assert.equal(trend.note, '2 轮 · 5 类堆叠')
+  const chart = trend.blocks.find((b) => b.type === 'chart')
+  assert.equal(chart.chart, 'stacked-bar')
+  assert.deepEqual(chart.series.map((s) => s.name), ['固定开销', '历史对话', '工具输出', '本轮消息', '未知'])
+  assert.equal(chart.labels.length, 2)
+  assert.equal(chart.series[0].values[0], fixedTokens)
+  assert.equal(chart.series[4].values[0], 0)
+  assert.equal(chart.series[2].values[1], tools)
+  // 历史轮次窗口占用
+  const turnsFold = foldOf(out, 'window-turns')
+  assert.equal(turnsFold.title, '历史轮次窗口占用')
+  assert.equal(turnsFold.note, '2 轮 · 默认最近 5 轮')
+  const turnTable = turnsFold.blocks.find((b) => b.type === 'table')
+  assert.deepEqual(turnTable.columns.map((c) => c.key), ['turn', 'peak', 'share'])
+  assert.deepEqual(turnTable.rows.map((r) => r.id), ['win-turn-2', 'win-turn-1'])
+  assert.deepEqual(turnTable.rows[0].cells.turn, { value: '第 2 轮', note: '3 次请求' })
+  assert.equal(turnTable.rows[0].cells.peak, '42,000')
+  assert.equal(turnTable.rows[0].cells.share, '4.2%')
+  assert.equal(turnTable.rows[1].cells.peak, '30,000')
+  assert.equal(turnTable.rows[1].cells.share, '3.0%')
+  // 工具输出排行
+  const toolsFold = foldOf(out, 'tools-fold')
+  assert.equal(toolsFold.title, '工具输出排行')
+  assert.equal(toolsFold.note, '整个会话 · 1,300 token · 3 次调用')
+  const toolTable = toolsFold.blocks.find((b) => b.type === 'table')
+  assert.deepEqual(toolTable.columns.map((c) => c.key), ['tool', 'calls', 'tokens', 'share'])
+  assert.deepEqual(toolTable.rows.map((r) => r.id), ['tool-0', 'tool-1', 'tool-2'])
+  assert.equal(toolTable.rows[0].cells.tool.value, 'bash（执行命令）')
+  assert.equal(toolTable.rows[0].cells.tool.note, '最大一次 1,000 token · ls -la')
+  assert.equal(toolTable.rows[0].cells.tokens, '1,000')
+  assert.equal(toolTable.rows[1].cells.tool.note, '最大一次 200 token · read /tmp/a.ts')
+  assert.equal(toolTable.rows[2].cells.tool.note, '最大一次 100 token')
+  assert.ok(toolsFold.blocks.some((b) => b.type === 'text' && b.text.includes('前 5 类')))
+  // 固定开销明细
+  const fixedFold = foldOf(out, 'fixed')
+  assert.equal(fixedFold.title, '固定开销明细')
+  assert.equal(fixedFold.note, `每轮一样 · ${M.fmtInt(fixedTokens)} token`)
+  const fixedTable = fixedFold.blocks.find((b) => b.type === 'table')
   assert.deepEqual(fixedTable.columns.map((c) => c.key), ['source', 'tokens', 'share'])
   assert.deepEqual(
-    fixedTable.rows.map((r) => (typeof r.cells.source === 'string' ? r.cells.source : r.cells.source.value)),
-    ['系统提示词 + 内置工具定义', 'MCP 工具定义', '技能简介', '记忆注入', '全局 AGENTS.md', '项目 AGENTS.md', '合计（实测校准）'],
+    fixedTable.rows.map((r) => r.cells.source.value ?? r.cells.source),
+    ['系统提示词 + 内置工具说明', 'MCP 工具说明', '技能简介', '记忆注入', '全局 AGENTS.md', '项目 AGENTS.md', '合计（按真实总量校正）'],
   )
-  const skillRow = fixedTable.rows.find((r) => r.id === 'fixed-skills')
-  const expectedSkillTokens = M.estimateTokens(
+  const skillTokens = M.estimateTokens(
     '<skills>\n' + M.skillBlock({ name: 'demo', description: 'Demo skill for context analyzer tests', location: SKILL_PATH }) + '</skills>',
   )
-  assert.equal(skillRow.cells.tokens, M.fmtInt(expectedSkillTokens))
-  const systemRow = fixedTable.rows.find((r) => r.id === 'fixed-system')
-  assert.equal(systemRow.cells.tokens, M.fmtInt(fixedTokens - expectedSkillTokens))
-  assert.ok(fixedTable.rows.some((r) => r.id === 'fixed-mcp' && r.cells.tokens === '—'))
+  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-skills').cells.tokens, M.fmtInt(skillTokens))
+  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-system').cells.tokens, M.fmtInt(fixedTokens - skillTokens))
   assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-total').cells.tokens, M.fmtInt(fixedTokens))
-  assert.ok(disclosure.blocks[1].text.includes('残差'))
-  assert.ok(disclosure.blocks[1].text.includes('换算口径'))
+  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-total').cells.share, '100%')
+  assert.ok(fixedFold.blocks[1].text.includes('合计实测'))
+  assert.ok(fixedFold.blocks[1].text.includes('无法拆分缓存'))
+  // 页脚
+  assert.ok(out.blocks[out.blocks.length - 1].text.includes('0.65'))
+})
 
-  // 工具输出排行（Top 5，4 列）
-  const toolTable = blocksOf(out, 'table')[0]
-  assert.deepEqual(toolTable.columns.map((c) => c.key), ['tool', 'calls', 'tokens', 'share'])
-  assert.deepEqual(toolTable.rows.map((r) => r.cells.tool), [
-    { value: 'bash（执行命令）', note: 'ls -la' },
-    { value: 'read（读文件）', note: 'read /tmp/a.ts' },
-    'get_search_content',
-  ])
-  assert.equal(toolTable.rows[0].cells.tokens, '1,000')
-  assert.equal(toolTable.rows[0].cells.share, '76.9%')
-  assert.equal(toolTable.rows[0].cells.calls, '1')
-
-  // 最大的单次输出（底部折叠）
-  const biggestFold = foldOf(out, 'biggest')
-  assert.ok(biggestFold)
-  assert.equal(biggestFold.open, false)
-  const biggestTable = biggestFold.blocks.find((b) => b.type === 'table')
-  assert.equal(biggestTable.rows.length, 3)
-  assert.deepEqual(biggestTable.rows[0].cells.tool, { value: 'bash（执行命令）', note: '第 2 轮' })
-  assert.equal(biggestTable.rows[0].cells.what, 'ls -la')
-  assert.equal(biggestTable.rows[0].cells.tokens, '1,000')
-
-  // 增长曲线（只画峰值，不再画模型窗口线）
-  const chart = blockOf(out, 'chart')
-  assert.equal(chart.chart, 'line')
-  assert.deepEqual(chart.labels, ['第1轮', '第2轮'])
-  assert.deepEqual(chart.series, [{ name: '每轮上下文峰值', values: [30000, 42000] }])
-
-  // 按轮次表（底部折叠；新到旧）
-  const turnsFold = foldOf(out, 'turns-fold')
-  assert.ok(turnsFold)
-  assert.equal(turnsFold.open, false)
-  assert.ok(turnsFold.note.includes('共 2 轮'))
-  const turnTable = turnsFold.blocks.find((b) => b.type === 'table')
-  assert.deepEqual(turnTable.columns.map((c) => c.key), ['turn', 'requests', 'peak', 'tools'])
-  assert.deepEqual(turnTable.rows.map((r) => r.id), ['turn-2', 'turn-1'])
-  assert.deepEqual(turnTable.rows[0].cells.turn, { value: '第 2 轮', tone: 'info', note: '起点约 30,000' })
-  assert.equal(turnTable.rows[0].cells.peak, '42,000')
-  assert.equal(turnTable.rows[0].cells.requests, '3')
-  assert.deepEqual(turnTable.rows[0].cells.tools, {
-    value: `${M.fmtInt(M.estimateToolTokens(4940))} token`,
-    note: 'bash（执行命令）',
+test('view.data：窗口口径无用量记录时仍给估算并提示', async () => {
+  const { emit, plugin } = loadPlugin({
+    storage: new Map([['ui:s1', { ledger: 'window' }]]),
+    files: defaultFiles(),
+    dirs: defaultDirs(),
   })
-  assert.deepEqual(turnTable.rows[0].actions, [{ id: 'pick-turn', label: '看这一轮' }])
-  assert.equal(turnTable.rows[1].cells.requests, '1')
-  assert.equal(turnTable.rows[1].cells.tools, '—')
-  // 只有 2 轮，不需要「展开全部」二层折叠
-  assert.equal(turnsFold.blocks.some((b) => b.type === 'disclosure'), false)
-
-  // 所有折叠块都在底部：fixed → biggest → turns-fold，且在曲线之后
-  const folds = out.blocks.filter((b) => b.type === 'disclosure').map((b) => b.id)
-  assert.deepEqual(folds, ['fixed', 'biggest', 'turns-fold'])
-  const chartIndex = out.blocks.findIndex((b) => b.type === 'chart')
-  const firstFoldIndex = out.blocks.findIndex((b) => b.type === 'disclosure')
-  assert.ok(firstFoldIndex > chartIndex)
-
-  // 提示：只留固定开销占比等不重复的提示（不再有工具最大来源和 list 列表）
-  const notices = blocksOf(out, 'notice')
-  assert.ok(notices.some((n) => n.title.startsWith('固定开销占第 1 轮上下文的')))
-  assert.ok(!notices.some((n) => n.title.includes('工具输出最大来源')))
-  assert.equal(blockOf(out, 'list'), undefined)
-
-  // 脚注包含换算口径
-  const footer = out.blocks[out.blocks.length - 1]
-  assert.equal(footer.type, 'text')
-  assert.ok(footer.text.includes('0.65'))
-  assert.ok(footer.text.includes('3.8'))
-
-  // 解析了会话、模型目录与技能文件
-  assert.ok(state.storage.has('usage:s1'))
-})
-
-test('view.data：没有用量记录时给出提示并如实标估算', async () => {
-  const { emit } = loadPlugin({ storage: new Map(), files: defaultFiles(), dirs: defaultDirs() })
+  const M = plugin.__internals
   const out = await emit('view.data', viewRequest())
-  const notices = blocksOf(out, 'notice')
-  assert.ok(notices.some((n) => n.title === '还没有真实用量记录'))
+  const notice = blocksOf(out, 'notice').find((n) => n.title === '还没有用量记录')
+  assert.ok(notice)
+  assert.ok(notice.text.includes('估算'))
   const stats = statsOf(out)
-  assert.equal(stats[0].label, '本轮上下文')
-  assert.equal(stats[0].note, '估算（无用量记录）')
+  assert.equal(stats[0].note, '第 2 轮 · 估算')
   assert.ok(String(stats[1].value).startsWith('≈'))
-  assert.ok(foldOf(out, 'fixed').blocks.some((b) => b.type === 'text' && b.text.includes('扫描估算')))
-  const fixedTable = foldOf(out, 'fixed').blocks.find((b) => b.type === 'table')
-  const systemRow = fixedTable.rows.find((r) => r.id === 'fixed-system')
-  assert.equal(systemRow.cells.tokens, '—')
-  // 没有图表，但有文字说明
-  assert.equal(blockOf(out, 'chart'), undefined)
-  assert.ok(blocksOf(out, 'text').some((b) => b.text.includes('暂无真实用量记录')))
-})
-
-test('view.data：按轮次切换后顶部数字与构成跟着变', async () => {
-  const storage = defaultStorage()
-  const { emit } = loadPlugin({ storage, files: defaultFiles(), dirs: defaultDirs() })
-  // view.action 选中第 1 轮
-  await emit('view.action', { view: 'bill', action: 'pick-turn', row: 'turn-1', context: { session: SESSION } })
-  assert.deepEqual(storage.get('ui:s1'), { mode: 'turn', turn: 1 })
-  const out = await emit('view.data', viewRequest())
-  const stats = statsOf(out)
-  assert.equal(stats[0].label, '第 1 轮上下文')
-  assert.equal(stats[0].value, '30,000')
-  assert.ok(out.blocks[0].description.includes('第 1 轮 · 第 1 轮') || out.blocks[0].description.includes('第 1 轮'))
-  const buttons = out.blocks[1].actions
-  assert.equal(buttons.find((a) => a.id === 'range-turn').primary, true)
   const progress = blocksOf(out, 'progress')
-  assert.equal(progress[2].note, '0.0% · 约 0 token')
+  assert.equal(progress[0].label, '固定开销（估算）')
+  const skillTokens = M.estimateTokens(
+    '<skills>\n' + M.skillBlock({ name: 'demo', description: 'Demo skill for context analyzer tests', location: SKILL_PATH }) + '</skills>',
+  )
+  // 无实测固定开销时，固定部分取配置扫描和
+  const compTokens = progress.map((b) => Number(String(/· ([\d,]+) token/.exec(b.note)[1]).replace(/,/g, '')))
+  assert.equal(compTokens[0], skillTokens)
+  assert.equal(compTokens[4], 0)
+  // 走势/历史是“暂无”
+  const trend = foldOf(out, 'window-trend')
+  assert.equal(trend.blocks[0].type, 'text')
+  assert.ok(trend.blocks[0].text.includes('暂无用量记录'))
+  assert.equal(foldOf(out, 'window-turns').blocks[0].type, 'text')
+  // 工具排行和固定明细仍可用
+  assert.ok(foldOf(out, 'tools-fold'))
+  const fixedTable = foldOf(out, 'fixed').blocks.find((b) => b.type === 'table')
+  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-system').cells.tokens, '—')
+  assert.equal(fixedTable.rows.find((r) => r.id === 'fixed-total').cells.source, '合计（扫描估算）')
+  // 没有固定开销提示条
+  assert.ok(!blocksOf(out, 'notice').some((n) => n.title.startsWith('固定开销占第')))
 })
 
-test('view.data：整个会话取峰值最高的轮次', async () => {
-  const storage = defaultStorage()
-  const { emit } = loadPlugin({ storage, files: defaultFiles(), dirs: defaultDirs() })
-  await emit('view.action', { view: 'bill', action: 'range-all', context: { session: SESSION } })
-  assert.equal(storage.get('ui:s1').mode, 'all')
-  const out = await emit('view.data', viewRequest())
-  const stats = statsOf(out)
-  assert.equal(stats[0].label, '会话峰值上下文')
-  assert.equal(stats[0].value, '42,000')
-  assert.equal(out.blocks[1].actions.find((a) => a.id === 'range-all').primary, true)
+test('view.data：窗口口径下没有会话轮次 / 读取失败', async () => {
+  const empty = loadPlugin({ storage: new Map([['ui:s1', { ledger: 'window' }]]), turns: [] })
+  const outEmpty = await empty.emit('view.data', viewRequest())
+  assert.equal(outEmpty.blocks[0].type, 'heading')
+  assert.equal(outEmpty.blocks[2].type, 'empty')
+  assert.equal(outEmpty.blocks[2].title, '这个会话还没有对话')
+
+  const failed = loadPlugin({ storage: new Map([['ui:s1', { ledger: 'window' }]]), sessionReadError: '磁盘错误' })
+  const outFail = await failed.emit('view.data', viewRequest())
+  const notice = blockOf(outFail, 'notice')
+  assert.equal(notice.tone, 'danger')
+  assert.equal(notice.title, '读不到会话记录')
+  assert.ok(notice.text.includes('磁盘错误'))
+  assert.deepEqual(outFail.actions, [{ id: 'retry', label: '重试', icon: 'reload', primary: true }])
 })
 
-test('view.action：切换范围、重试与未知动作', async () => {
+test('view.action：切换口径、重试与未知动作', async () => {
   const { emit, state } = loadPlugin({ storage: new Map() })
-  const payload = { view: 'bill', action: 'range-latest', context: { session: SESSION } }
+  const payload = { view: 'bill', action: 'ledger-window', context: { session: SESSION } }
   assert.equal(await emit('view.action', payload), undefined)
-  assert.deepEqual(state.storage.get('ui:s1'), { mode: 'latest', turn: null })
-  await emit('view.action', { ...payload, action: 'range-turn' })
-  assert.deepEqual(state.storage.get('ui:s1'), { mode: 'turn', turn: null })
-  await emit('view.action', { ...payload, action: 'range-all' })
-  assert.deepEqual(state.storage.get('ui:s1'), { mode: 'all', turn: null })
-  await emit('view.action', { ...payload, action: 'pick-turn', row: 'turn-7' })
-  assert.deepEqual(state.storage.get('ui:s1'), { mode: 'turn', turn: 7 })
+  assert.deepEqual(state.storage.get('ui:s1'), { ledger: 'window' })
+  await emit('view.action', { ...payload, action: 'ledger-fee' })
+  assert.deepEqual(state.storage.get('ui:s1'), { ledger: 'fee' })
+  const before = JSON.stringify(state.storage.get('ui:s1'))
   assert.equal(await emit('view.action', { ...payload, action: 'retry' }), undefined)
-  const unknown = await emit('view.action', { ...payload, action: 'wat' })
-  assert.equal(unknown.error, '没有这个动作 wat')
+  assert.equal(JSON.stringify(state.storage.get('ui:s1')), before)
+  const unknown = await emit('view.action', { ...payload, action: 'pick-turn' })
+  assert.equal(unknown.error, '没有这个动作 pick-turn')
   assert.equal(await emit('view.action', { view: 'other', action: 'x' }), undefined)
+  assert.equal(await emit('view.action', { view: 'bill', action: 'ledger-window' }), undefined)
 })
 
-test('view.data：切到不存在的轮次时给提示并退回最新', async () => {
-  const storage = defaultStorage()
-  const { emit } = loadPlugin({ storage, files: defaultFiles(), dirs: defaultDirs() })
-  await emit('view.action', { view: 'bill', action: 'pick-turn', row: 'turn-99', context: { session: SESSION } })
-  const out = await emit('view.data', viewRequest())
-  const notices = blocksOf(out, 'notice')
-  assert.ok(notices.some((n) => n.title === '找不到第 99 轮'))
-  assert.equal(statsOf(out)[0].value, '42,000')
-})
-
-test('view.data：非 pi 会话明确说明只适配 pi', async () => {
+test('view.data：非 pi 会话窗口口径提示只适配 pi，不给模型窗口与固定明细', async () => {
   const session = { ...SESSION, agent: 'codex' }
-  const { emit } = loadPlugin({ storage: new Map(), files: defaultFiles(), dirs: defaultDirs() })
+  const { emit } = loadPlugin({ storage: new Map([['usage:s1', usageRaw()], ['ui:s1', { ledger: 'window' }]]), files: defaultFiles(), dirs: defaultDirs() })
   const out = await emit('view.data', viewRequest({ context: { session, project: null } }))
   const notice = blocksOf(out, 'notice').find((n) => n.title === '只适配了 pi 会话')
   assert.ok(notice)
   assert.ok(notice.text.includes('codex'))
+  assert.equal(statsOf(out)[1].value, '—')
+  assert.equal(statsOf(out)[1].note, '未找到模型窗口')
   assert.equal(foldOf(out, 'fixed'), undefined)
-  assert.equal(statsOf(out)[2].value, '—')
+  assert.ok(foldOf(out, 'tools-fold'))
 })
 
 test('view.data：工具输出排行超过 5 类时合并其余', async () => {
@@ -753,9 +801,9 @@ test('view.data：工具输出排行超过 5 类时合并其余', async () => {
       ),
     },
   ]
-  const { emit } = loadPlugin({ storage: new Map(), files: defaultFiles(), dirs: defaultDirs(), turns })
+  const { emit } = loadPlugin({ storage: new Map([['ui:s1', { ledger: 'window' }]]), files: defaultFiles(), dirs: defaultDirs(), turns })
   const out = await emit('view.data', viewRequest())
-  const toolTable = blocksOf(out, 'table')[0]
+  const toolTable = foldOf(out, 'tools-fold').blocks.find((b) => b.type === 'table')
   assert.equal(toolTable.rows.length, 6)
   assert.equal(toolTable.rows[5].id, 'tool-rest')
   assert.equal(toolTable.rows[5].cells.tool, '其余 5 类')
@@ -765,7 +813,7 @@ test('view.data：技能扫描跳过 disable-model-invocation 并按名字去重
   const files = {
     ...defaultFiles(),
     '~/.pi/agent/skills/disabled/SKILL.md': '---\nname: disabled\ndescription: hidden\ndisable-model-invocation: true\n---\n',
-    '~/.agents/skills/demo/SKILL.md': SKILL_TEXT, // 同名，应被去重
+    '~/.agents/skills/demo/SKILL.md': SKILL_TEXT,
     '~/.agents/skills/extra/SKILL.md': '---\nname: extra\ndescription: Extra skill\n---\n',
   }
   const dirs = {
@@ -778,11 +826,11 @@ test('view.data：技能扫描跳过 disable-model-invocation 并按名字去重
       { path: 'extra', kind: 'folder' },
     ],
   }
-  const { emit, plugin } = loadPlugin({ storage: new Map(), files, dirs })
+  const { emit, plugin } = loadPlugin({ storage: new Map([['ui:s1', { ledger: 'window' }]]), files, dirs })
   const out = await emit('view.data', viewRequest())
   const fixedTable = foldOf(out, 'fixed').blocks.find((b) => b.type === 'table')
   const skillRow = fixedTable.rows.find((r) => r.id === 'fixed-skills')
-  assert.ok(skillRow.cells.source.note.includes('2 个模型可见技能'))
+  assert.ok(skillRow.cells.source.note.includes('2 个可用技能的简介'))
   const M = plugin.__internals
   const expected =
     '<skills>\n' +
@@ -792,26 +840,29 @@ test('view.data：技能扫描跳过 disable-model-invocation 并按名字去重
   assert.equal(skillRow.cells.tokens, M.fmtInt(M.estimateTokens(expected)))
 })
 
-test('view.data：模型不在目录里时百分比留空', async () => {
+test('view.data：模型不在目录里时百分比留空、占窗口列显示 —', async () => {
   const files = {
     ...defaultFiles(),
     [PI_DATA_FILE]: JSON.stringify({ 'openai-completions': { 'chat:other': { id: 'other', contextWindow: 1000 } } }),
   }
-  const { emit } = loadPlugin({ storage: defaultStorage(), files, dirs: defaultDirs() })
+  const storage = new Map([['usage:s1', usageRaw()], ['ui:s1', { ledger: 'window' }]])
+  const { emit } = loadPlugin({ storage, files, dirs: defaultDirs() })
   const out = await emit('view.data', viewRequest())
   const stats = statsOf(out)
   assert.equal(stats[1].value, '—')
   assert.equal(stats[1].note, '未找到模型窗口')
-  const chart = blockOf(out, 'chart')
-  assert.deepEqual(chart.series.map((s) => s.name), ['每轮上下文峰值'])
+  const turnTable = foldOf(out, 'window-turns').blocks.find((b) => b.type === 'table')
+  assert.equal(turnTable.rows[0].cells.share, '—')
+  assert.ok(foldOf(out, 'window-trend').blocks.some((b) => b.type === 'chart'))
 })
 
 test('view.data：只有用量记录里的裸模型名时也能查窗口', async () => {
   const session = { ...SESSION, model: null }
-  const { emit } = loadPlugin({ storage: defaultStorage(), files: defaultFiles(), dirs: defaultDirs() })
+  const storage = new Map([['usage:s1', usageRaw()], ['ui:s1', { ledger: 'window' }]])
+  const { emit } = loadPlugin({ storage, files: defaultFiles(), dirs: defaultDirs() })
   const out = await emit('view.data', viewRequest({ context: { session, project: null } }))
   assert.equal(statsOf(out)[1].value, '4.2%')
-  assert.equal(statsOf(out)[1].note, '窗口 1,000,000 token')
+  assert.equal(statsOf(out)[1].note, '模型窗口 1,000,000 token')
 })
 
 test('view.data：不读 Kettu 受保护路径（models-store/settings/全局 mcp.json）', async () => {
@@ -825,64 +876,24 @@ test('view.data：不读 Kettu 受保护路径（models-store/settings/全局 mc
   assert.ok(!readPaths.includes('~/.pi/agent/mcp.json'))
 })
 
-test('view.data：有回落时曲线加疑似压缩系列与发现', async () => {
-  const usage = usageRaw({
-    turns: [
-      {
-        n: 1, at: 1, model: 'deepseek-v4.1-flash', outcome: 'completed', durationMs: 1,
-        requestCount: 1, peakContextTokens: 30000, inputTokens: 1, outputTokens: 1,
-        reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estUsd: null,
-      },
-      {
-        n: 2, at: 2, model: 'deepseek-v4.1-flash', outcome: 'completed', durationMs: 1,
-        requestCount: 1, peakContextTokens: 100000, inputTokens: 1, outputTokens: 1,
-        reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estUsd: null,
-      },
-      {
-        n: 3, at: 3, model: 'deepseek-v4.1-flash', outcome: 'completed', durationMs: 1,
-        requestCount: 1, peakContextTokens: 50000, inputTokens: 1, outputTokens: 1,
-        reasoningTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estUsd: null,
-      },
-    ],
+test('view.data：窗口走势图固定 5 类，不画压缩系列', async () => {
+  const { emit } = loadPlugin({
+    storage: new Map([['usage:s1', usageRaw()], ['ui:s1', { ledger: 'window' }]]),
+    files: defaultFiles(),
+    dirs: defaultDirs(),
   })
-  const turns = [
-    { number: 1, agent: 'pi', user: 'a', assistant: 'b', tools: [] },
-    { number: 2, agent: 'pi', user: 'a', assistant: 'b', tools: [] },
-    { number: 3, agent: 'pi', user: 'a', assistant: 'b', tools: [] },
-  ]
-  const { emit } = loadPlugin({ storage: defaultStorage(usage), files: defaultFiles(), dirs: defaultDirs(), turns })
   const out = await emit('view.data', viewRequest())
-  const chart = blockOf(out, 'chart')
-  assert.equal(chart.series.length, 2)
-  assert.deepEqual(chart.series[1], { name: '疑似压缩', values: [null, null, 50000] })
-  const dropNotice = blocksOf(out, 'notice').find((n) => n.title === '检测到 1 次上下文回落（疑似压缩）')
-  assert.ok(dropNotice)
-  assert.ok(dropNotice.text.includes('第 3 轮'))
+  const chart = foldOf(out, 'window-trend').blocks.find((b) => b.type === 'chart')
+  assert.deepEqual(chart.series.map((s) => s.name), ['固定开销', '历史对话', '工具输出', '本轮消息', '未知'])
+  assert.ok(!chart.series.some((s) => s.name.includes('压缩')))
 })
 
 test('view.data：会话记录被截断时给出提示', async () => {
-  // 造 420 轮：每页最多 20 轮 × 20 页 = 400 轮
   const turns = Array.from({ length: 420 }, (_, i) => ({
     number: i + 1, agent: 'pi', user: `u${i}`, assistant: `a${i}`, tools: [],
   }))
-  const { emit } = loadPlugin({ storage: new Map(), files: defaultFiles(), dirs: defaultDirs(), turns })
+  const { emit } = loadPlugin({ storage: new Map([['ui:s1', { ledger: 'window' }]]), files: defaultFiles(), dirs: defaultDirs(), turns })
   const out = await emit('view.data', viewRequest())
   const notices = blocksOf(out, 'notice')
   assert.ok(notices.some((n) => n.title === '会话记录很长'))
-  const turnsFold = foldOf(out, 'turns-fold')
-  const recentTable = turnsFold.blocks.find((b) => b.type === 'table')
-  assert.equal(recentTable.rows.length, 5)
-  const allFold = turnsFold.blocks.find((b) => b.type === 'disclosure')
-  assert.ok(allFold)
-  assert.equal(allFold.blocks.find((b) => b.type === 'table').rows.length, 195)
-  assert.ok(JSON.stringify(turnsFold).includes('只列最近 200 轮'))
-})
-
-test('view.data：按轮次模式且未指定轮次时用最近一轮', async () => {
-  const storage = defaultStorage()
-  const { emit } = loadPlugin({ storage, files: defaultFiles(), dirs: defaultDirs() })
-  storage.set('ui:s1', { mode: 'turn', turn: null })
-  const out = await emit('view.data', viewRequest())
-  assert.equal(statsOf(out)[0].value, '42,000')
-  assert.ok(out.blocks[0].description.includes('第 2 轮'))
 })

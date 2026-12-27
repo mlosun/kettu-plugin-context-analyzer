@@ -34,9 +34,7 @@ const USAGE_KEEP_TURNS = 300
 const MAX_TURN_PAGES = 20
 const PAGE_TURNS = 20
 const TOP_TOOL_ROWS = 5
-const TOP_OUTPUT_ROWS = 6
 const RECENT_TURNS_SHOWN = 5
-const MAX_TABLE_TURNS = 200
 const FIXED_CACHE_TTL = 5 * 60_000
 const GLOBAL_CACHE_TTL = 5 * 60_000
 const SKILL_TEXT_PREFIX = 8192
@@ -305,7 +303,7 @@ function toolLabelOf(tool) {
  */
 
 /**
- * @typedef {{ mode: 'latest' | 'turn' | 'all', turn: number | null }} UiState
+ * @typedef {{ ledger: 'fee' | 'window' }} UiState
  */
 
 /**
@@ -349,11 +347,7 @@ function parseUsageList(raw) {
  */
 function parseUiState(raw) {
   const rec = asRecord(raw)
-  const mode = rec?.mode
-  const turn = toNumberOrNull(rec?.turn)
-  if (mode === 'all') return { mode: 'all', turn: null }
-  if (mode === 'turn') return { mode: 'turn', turn }
-  return { mode: 'latest', turn: null }
+  return { ledger: rec?.ledger === 'window' ? 'window' : 'fee' }
 }
 
 // ---------- 会话轮次与工具 ----------
@@ -992,7 +986,7 @@ async function scanMemoryConfig() {
   return {
     tokens: 0,
     path: '~/.pi/agent/hermes-memory-config.json',
-    note: `${mode}：只注入记忆策略块（并入系统提示词残差），不注入记忆正文`,
+    note: '当前只注入使用规则，不注入记忆正文（算进上一项）',
   }
 }
 
@@ -1064,20 +1058,20 @@ async function scanFixed(session) {
   const items = [
     {
       key: 'mcp',
-      label: 'MCP 工具定义',
+      label: 'MCP 工具说明',
       tokens: null,
       path: mcp.found.length > 0 ? mcp.found.join(' + ') : '~/.pi/agent/mcp.json（Kettu 不开放读取）',
       note:
         mcp.servers > 0
-          ? `项目 .pi/mcp.json 有 ${mcp.servers} 个 MCP 服务；工具 schema 无法读取，计入系统提示词残差`
-          : 'Kettu 不开放读取 pi 的全局 mcp.json；MCP 工具定义（若有）计入系统提示词残差',
+          ? `项目 .pi/mcp.json 有 ${mcp.servers} 个 MCP 服务；工具说明读不到，已算进上一项`
+          : 'Kettu 不许插件读全局配置；有的话已经算进上一项',
     },
     {
       key: 'skills',
       label: '技能简介',
       tokens: skillsTokens,
       path: skillPathLabel,
-      note: `${skills.length} 个模型可见技能（只算名称、描述、路径）`,
+      note: `${skills.length} 个可用技能的简介（名称、说明、位置）`,
     },
     {
       key: 'memory',
@@ -1361,24 +1355,206 @@ async function recordTurnUsage(session, outcome, durationMs, usage) {
 // ---------- 页面块 ----------
 
 /** @param {UiState} state */
-function rangeButtonsBlock(state) {
-  const active = state.mode
+function ledgerButtonsBlock(state) {
   /** @type {ViewAction[]} */
   const actions = [
-    { id: 'range-latest', label: '最新一次', icon: 'clock' },
-    { id: 'range-turn', label: '按轮次', icon: 'list' },
-    { id: 'range-all', label: '整个会话', icon: 'chart' },
+    { id: 'ledger-fee', label: '费用', icon: 'tag' },
+    { id: 'ledger-window', label: '窗口占用', icon: 'chart' },
   ]
   for (const action of actions) {
     if (
-      (action.id === 'range-latest' && active === 'latest') ||
-      (action.id === 'range-turn' && active === 'turn') ||
-      (action.id === 'range-all' && active === 'all')
+      (action.id === 'ledger-fee' && state.ledger === 'fee') ||
+      (action.id === 'ledger-window' && state.ledger === 'window')
     ) {
       action.primary = true
     }
   }
-  return /** @type {import('../index').ButtonsBlock} */ ({ type: 'buttons', id: 'range', actions })
+  return /** @type {import('../index').ButtonsBlock} */ ({ type: 'buttons', id: 'ledger-tabs', actions })
+}
+
+/**
+ * @typedef {{ hit: number, miss: number, out: number, input: number, total: number, req: number | null, peak: number | null }} UsageFigures
+ */
+
+/**
+ * Token 用量三分类（和 DeepSeek 一致）：
+ * 输入·缓存命中 = cacheReadTokens；输入·未命中 = inputTokens + cacheWriteTokens；输出 = outputTokens。
+ * @param {UsageTurn} u
+ * @returns {UsageFigures}
+ */
+function usageFigures(u) {
+  const hit = Math.max(0, u.cacheReadTokens)
+  const miss = Math.max(0, u.inputTokens) + Math.max(0, u.cacheWriteTokens)
+  const out = Math.max(0, u.outputTokens)
+  const input = hit + miss
+  return {
+    hit,
+    miss,
+    out,
+    input,
+    total: input + out,
+    req: typeof u.requestCount === 'number' ? u.requestCount : null,
+    peak: typeof u.peakContextTokens === 'number' ? u.peakContextTokens : null,
+  }
+}
+
+/**
+ * @param {PageBlock[]} blocks
+ * @param {{ label: string, tokens: number }[]} rows
+ * @param {number} total
+ * @param {import('../index').ViewBadge['tone'][]} tones
+ */
+function addProgressBars(blocks, rows, total, tones) {
+  let cumulative = 0
+  let previousDone = 0
+  rows.forEach((row, index) => {
+    const share = total > 0 ? row.tokens / total : 0
+    cumulative += share
+    const rounded = Math.round(Math.min(1, cumulative) * 100)
+    const done = Math.max(0, rounded - previousDone)
+    previousDone = rounded
+    blocks.push({
+      type: 'progress',
+      label: row.label,
+      note: `${fmtPct(share)} · ${fmtInt(row.tokens)} token`,
+      done,
+      total: 100,
+      tone: tones[index] ?? 'neutral',
+    })
+  })
+}
+
+/**
+ * 窗口占用构成：固定 + 历史 + 工具 + 消息，差额单列为「未知」；总用量为实测时按实测对齐。
+ * @param {import('../index').SessionTurn} turn
+ * @param {number} n
+ * @param {import('../index').SessionTurn[]} turns
+ * @param {number} fixedBase
+ * @param {number | null} totalReal
+ */
+function windowComposition(turn, n, turns, fixedBase, totalReal) {
+  const history = estimateHistoryBefore(turns, n)
+  const tools = toolTokensOf(turn)
+  const message = estimateTokens(turn.user)
+  let fixed = fixedBase
+  let h = history
+  let tl = tools
+  let msg = message
+  let unknown = 0
+  let total = fixed + h + tl + msg
+  if (typeof totalReal === 'number' && totalReal > 0) {
+    const known = fixed + h + tl + msg
+    if (known > totalReal) {
+      const k = totalReal / known
+      fixed *= k
+      h *= k
+      tl *= k
+      msg *= k
+      total = totalReal
+    } else {
+      unknown = totalReal - known
+      total = totalReal
+    }
+  }
+  return { fixed, history: h, tools: tl, message: msg, unknown, total }
+}
+
+/** @param {UsageTurn[]} list */
+function makeFeeTable(list) {
+  /** @type {import('../index').TableBlock} */
+  const table = {
+    type: 'table',
+    id: 'fee-turns',
+    columns: [
+      { key: 'turn', label: '轮次' },
+      { key: 'hit', label: '缓存命中', align: 'end' },
+      { key: 'miss', label: '未命中', align: 'end' },
+      { key: 'out', label: '输出', align: 'end' },
+    ],
+    rows: list.map((u) => {
+      const f = usageFigures(u)
+      return {
+        id: `fee-turn-${u.n}`,
+        cells: {
+          turn: { value: `第 ${u.n} 轮`, note: `${f.req ?? '—'} 次请求` },
+          hit: {
+            value: fmtInt(f.hit),
+            note: f.input > 0 ? `占输入 ${fmtPct(f.hit / f.input)}` : '—',
+          },
+          miss: fmtInt(f.miss),
+          out: fmtInt(f.out),
+        },
+      }
+    }),
+  }
+  return table
+}
+
+/** @param {UsageTurn[]} list @param {number | null} windowTokens */
+function makeWindowTurnsTable(list, windowTokens) {
+  /** @type {import('../index').TableBlock} */
+  const table = {
+    type: 'table',
+    id: 'window-turns',
+    columns: [
+      { key: 'turn', label: '轮次' },
+      { key: 'peak', label: '窗口占用', align: 'end' },
+      { key: 'share', label: '占窗口', align: 'end' },
+    ],
+    rows: list.map((u) => {
+      const peak = typeof u.peakContextTokens === 'number' ? u.peakContextTokens : null
+      return {
+        id: `win-turn-${u.n}`,
+        cells: {
+          turn: { value: `第 ${u.n} 轮`, note: `${u.requestCount ?? '—'} 次请求` },
+          peak: peak !== null ? fmtInt(peak) : '—',
+          share: peak !== null && windowTokens ? fmtPct(peak / windowTokens) : '—',
+        },
+      }
+    }),
+  }
+  return table
+}
+
+/**
+ * @param {UsageTurn[]} usageDesc
+ */
+function makeFeeTurnFolds(usageDesc) {
+  /** @type {PageBlock[]} */
+  const blocks = [makeFeeTable(usageDesc.slice(0, RECENT_TURNS_SHOWN))]
+  const older = usageDesc.slice(RECENT_TURNS_SHOWN)
+  if (older.length > 0) {
+    blocks.push({
+      type: 'disclosure',
+      id: 'fee-turns-all',
+      title: `展开全部 ${usageDesc.length} 轮`,
+      note: `其余 ${older.length} 轮`,
+      open: false,
+      blocks: [makeFeeTable(older)],
+    })
+  }
+  return blocks
+}
+
+/**
+ * @param {UsageTurn[]} usageDesc
+ * @param {number | null} windowTokens
+ */
+function makeWindowTurnFolds(usageDesc, windowTokens) {
+  /** @type {PageBlock[]} */
+  const blocks = [makeWindowTurnsTable(usageDesc.slice(0, RECENT_TURNS_SHOWN), windowTokens)]
+  const older = usageDesc.slice(RECENT_TURNS_SHOWN)
+  if (older.length > 0) {
+    blocks.push({
+      type: 'disclosure',
+      id: 'window-turns-all',
+      title: `展开全部 ${usageDesc.length} 轮`,
+      note: `其余 ${older.length} 轮`,
+      open: false,
+      blocks: [makeWindowTurnsTable(older, windowTokens)],
+    })
+  }
+  return blocks
 }
 
 /**
@@ -1404,10 +1580,170 @@ async function billData(request) {
 
   const uiKey = `${UI_PREFIX}${session.id}`
   const state = parseUiState(await kettu.call('storage.get', uiKey))
-  const read = await readSessionTurns(session.id)
+  const usage = parseUsageList(await kettu.call('storage.get', `${USAGE_PREFIX}${session.id}`))
+  const usageByNumber = new Map(usage.map((u) => [u.n, u]))
+  const latestUsage = [...usage].reverse().find((u) => typeof u.peakContextTokens === 'number') ?? null
+  const rawModel = session.model ?? latestUsage?.model ?? null
+  const model = shortModel(rawModel)
+  const agent = typeof session.agent === 'string' ? session.agent : ''
+  const isPi = agent === 'pi' || agent.startsWith('pi~')
+  let windowTokens = null
+  if (isPi) {
+    const hit = (await resolveModelWindow(session.model)) ?? (await resolveModelWindow(latestUsage?.model))
+    if (hit) windowTokens = hit.window
+  }
 
+  // 标题 + 口径切换
+  blocks.push({
+    type: 'heading',
+    level: 2,
+    text: '上下文账单',
+    description: `${model ?? '模型未知'} · ${windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '模型窗口未知'}`,
+  })
+  blocks.push(ledgerButtonsBlock(state))
+
+  const footer = () =>
+    blocks.push({
+      type: 'text',
+      muted: true,
+      text:
+        '「实测」来自 Kettu 记录；「估算」按字数粗算（约 ±10%）。' +
+        `换算：中文 1 字 ≈ ${ZH_TOKENS_PER_CHAR} token；英文/数字/符号 ${EN_CHARS_PER_TOKEN} 字符 ≈ 1 token（工具输出同）。`,
+    })
+
+  // ===== 费用口径 =====
+  if (state.ledger === 'fee') {
+    if (usage.length === 0) {
+      blocks.push({
+        type: 'notice',
+        tone: 'warning',
+        title: '还没有用量记录',
+        text: 'Kettu 只在每轮结束时报告用量；插件装好并跑完至少一轮后，这里才会出现费用数字。',
+      })
+      footer()
+      return { blocks, scope: [model ?? '模型未知', windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '模型窗口未知'] }
+    }
+
+    // 最新一轮
+    const last = usage[usage.length - 1]
+    const lf = usageFigures(last)
+    blocks.push({
+      type: 'heading',
+      level: 3,
+      text: '最新一轮',
+      description: `第 ${last.n} 轮${lf.req !== null ? ` · ${lf.req} 次请求合计` : ''}`,
+    })
+    addProgressBars(
+      blocks,
+      [
+        { label: '输入 · 缓存命中', tokens: lf.hit },
+        { label: '输入 · 缓存未命中', tokens: lf.miss },
+        { label: '输出', tokens: lf.out },
+      ],
+      lf.total,
+      ['info', 'warning', 'success'],
+    )
+    const rate = lf.input > 0 ? fmtPct(lf.hit / lf.input) : '—'
+    blocks.push({
+      type: 'text',
+      text: `合计 ${fmtInt(lf.total)} token · 输入 ${fmtInt(lf.input)}${lf.req !== null ? ` · ${lf.req} 次请求` : ''} · 缓存命中率 ${rate}`,
+    })
+    let lastNote = ''
+    if (lf.req !== null && lf.req > 1) {
+      lastNote =
+        `这一轮发了 ${lf.req} 次请求，同样的内容重复计费：输入合计 ${fmtInt(lf.input)}` +
+        (lf.peak !== null ? `，大于窗口占用的 ${fmtInt(lf.peak)}` : '') +
+        '。输出另算；缓存命中只影响价格和速度。'
+    } else if (lf.req === 1) {
+      lastNote =
+        `这一轮只发 1 次请求：输入 ${fmtInt(lf.input)}` +
+        (lf.peak !== null ? `，等于窗口占用 ${fmtInt(lf.peak)}` : '') +
+        '。'
+    }
+    if (lastNote) blocks.push({ type: 'text', muted: true, text: lastNote })
+
+    // 会话汇总（费用可相加）
+    const sumHit = usage.reduce((sum, u) => sum + usageFigures(u).hit, 0)
+    const sumMiss = usage.reduce((sum, u) => sum + usageFigures(u).miss, 0)
+    const sumOut = usage.reduce((sum, u) => sum + usageFigures(u).out, 0)
+    const sumInput = sumHit + sumMiss
+    const sumTotal = sumInput + sumOut
+    const allReq = usage.every((u) => typeof u.requestCount === 'number')
+    const sumReq = usage.reduce((sum, u) => sum + (u.requestCount ?? 0), 0)
+    blocks.push({
+      type: 'heading',
+      level: 3,
+      text: '会话汇总',
+      description: `${usage.length} 轮${allReq ? ` · ${sumReq} 次请求` : ''}`,
+    })
+    addProgressBars(
+      blocks,
+      [
+        { label: '输入 · 缓存命中', tokens: sumHit },
+        { label: '输入 · 缓存未命中', tokens: sumMiss },
+        { label: '输出', tokens: sumOut },
+      ],
+      sumTotal,
+      ['info', 'warning', 'success'],
+    )
+    blocks.push({
+      type: 'text',
+      text: `合计 ${fmtInt(sumTotal)} token · 输入 ${fmtInt(sumInput)} · 缓存命中率 ${sumInput > 0 ? fmtPct(sumHit / sumInput) : '—'}`,
+    })
+    blocks.push({
+      type: 'text',
+      muted: true,
+      text: '只统计插件记录到的轮次，三类数字实测相加。缓存命中率 = 缓存命中 ÷ 全部输入。输出不算窗口占用；缓存命中只影响价格和速度。',
+    })
+
+    // 费用附加折叠
+    const desc = [...usage].reverse()
+    const lastF = usageFigures(last)
+    const lastRate = lastF.input > 0 ? fmtPct(lastF.hit / lastF.input) : '—'
+    /** @type {import('../index').ChartBlock} */
+    const trendChart = {
+      type: 'chart',
+      chart: 'stacked-bar',
+      title: '每轮 Token 用量',
+      description: '每根柱是一轮全部请求合计；请求次数多的轮次更高',
+      labels: usage.map((u) => `第${u.n}轮`),
+      series: [
+        { name: '输入 · 缓存命中', values: usage.map((u) => usageFigures(u).hit) },
+        { name: '输入 · 缓存未命中', values: usage.map((u) => usageFigures(u).miss) },
+        { name: '输出', values: usage.map((u) => usageFigures(u).out) },
+      ],
+    }
+    blocks.push({
+      type: 'disclosure',
+      id: 'fee-trend',
+      title: '每轮 Token 用量走势',
+      note: `${usage.length} 轮 · 堆叠显示`,
+      open: false,
+      blocks: [
+        {
+          type: 'text',
+          muted: true,
+          text: `最近一轮（第 ${last.n} 轮）合计 ${fmtInt(lastF.total)} token · 缓存命中 ${fmtInt(lastF.hit)} · 未命中 ${fmtInt(lastF.miss)} · 输出 ${fmtInt(lastF.out)} · 缓存命中率 ${lastRate}`,
+        },
+        trendChart,
+        { type: 'text', muted: true, text: '每根柱是一轮全部请求合计；请求次数多的轮次更高（内容重复发送）。缓存命中只影响价格和速度。' },
+      ],
+    })
+    blocks.push({
+      type: 'disclosure',
+      id: 'fee-turns',
+      title: '历史轮次 Token 用量明细',
+      note: `${usage.length} 轮 · 默认最近 ${RECENT_TURNS_SHOWN} 轮`,
+      open: false,
+      blocks: makeFeeTurnFolds(desc),
+    })
+    footer()
+    return { blocks, scope: [model ?? '模型未知', windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '模型窗口未知'] }
+  }
+
+  // ===== 窗口占用口径 =====
+  const read = await readSessionTurns(session.id)
   if (read.error) {
-    blocks.push({ type: 'heading', level: 2, text: '上下文账单' })
     blocks.push({
       type: 'notice',
       tone: 'danger',
@@ -1416,9 +1752,7 @@ async function billData(request) {
     })
     return { blocks, actions: [{ id: 'retry', label: '重试', icon: 'reload', primary: true }] }
   }
-
   if (read.turns.length === 0) {
-    blocks.push({ type: 'heading', level: 2, text: '上下文账单' })
     blocks.push({
       type: 'empty',
       title: '这个会话还没有对话',
@@ -1427,26 +1761,15 @@ async function billData(request) {
     })
     return { blocks }
   }
-
   const turns = read.turns
-  const usage = parseUsageList(await kettu.call('storage.get', `${USAGE_PREFIX}${session.id}`))
-  const latestUsage = [...usage].reverse().find((u) => typeof u.peakContextTokens === 'number') ?? null
+  const turnsByNumber = new Map(turns.map((t) => [t.number, t]))
+  const focus = (latestUsage && turnsByNumber.get(latestUsage.n)) || turns[turns.length - 1]
+  const focusUsage = usageByNumber.get(focus.number) ?? null
+  const totalReal = typeof focusUsage?.peakContextTokens === 'number' ? focusUsage.peakContextTokens : null
   const scan = await scanFixed(session)
 
-  // 模型与窗口
-  const rawModel = session.model ?? latestUsage?.model ?? null
-  const model = shortModel(rawModel)
-  let windowTokens = null
-  if (scan.supported) {
-    const hit = (await resolveModelWindow(session.model)) ?? (await resolveModelWindow(latestUsage?.model))
-    if (hit) windowTokens = hit.window
-  }
-
-  /** @type {import('../index').PageBlock[]} */
-  const notices = []
-
   if (!scan.supported) {
-    notices.push({
+    blocks.push({
       type: 'notice',
       tone: 'info',
       title: '只适配了 pi 会话',
@@ -1454,86 +1777,48 @@ async function billData(request) {
     })
   }
   if (read.truncated) {
-    notices.push({
+    blocks.push({
       type: 'notice',
       tone: 'info',
       title: '会话记录很长',
-      text: `只读了最近约 ${turns.length} 轮（最多 ${MAX_TURN_PAGES} 页）；工具排行与历史对话估算基于已读部分，固定开销反推可能偏高。`,
+      text: `只读了最近约 ${turns.length} 轮（最多 ${MAX_TURN_PAGES} 页）；工具排行与历史估算基于已读部分。`,
     })
   }
   if (usage.length === 0) {
-    notices.push({
+    blocks.push({
       type: 'notice',
       tone: 'warning',
-      title: '还没有真实用量记录',
-      text: 'Kettu 只在每轮结束时报告用量；插件装好并跑完至少一轮后，这里才有真实上下文总量、固定开销实测和增长曲线。下面的构成是对会话记录的估算。',
+      title: '还没有用量记录',
+      text: 'Kettu 只在每轮结束时报告用量；插件装好并跑完至少一轮后，这里才有窗口占用实测和走势。下面按会话记录估算。',
     })
   }
 
-  // 选定焦点轮次
-  const turnsByNumber = new Map(turns.map((t) => [t.number, t]))
-  /** @type {import('../index').SessionTurn | null} */
-  let focus = null
-  const requestedTurn = state.mode === 'turn' ? state.turn : null
-  if (state.mode === 'turn' && requestedTurn !== null) {
-    const hit = turnsByNumber.get(requestedTurn) ?? null
-    if (hit) focus = hit
-    else if (requestedTurn > 0) {
-      notices.push({
-        type: 'notice',
-        tone: 'warning',
-        title: `找不到第 ${requestedTurn} 轮`,
-        text: '可能已被删掉，或超出了这次读取的范围；下面显示最新一轮。',
-      })
-    }
-  }
-  if (!focus && state.mode === 'all') {
-    let best = null
-    for (const u of usage) {
-      if (typeof u.peakContextTokens !== 'number') continue
-      if (!best || u.peakContextTokens > (best.peakContextTokens ?? -1)) best = u
-    }
-    if (best) focus = turnsByNumber.get(best.n) ?? null
-  }
-  if (!focus) {
-    const fallbackUsage = latestUsage
-    if (fallbackUsage) focus = turnsByNumber.get(fallbackUsage.n) ?? null
-  }
-  if (!focus) focus = turns[turns.length - 1]
-
-  const focusNumber = focus ? focus.number : -1
-  const usageByNumber = new Map(usage.map((u) => [u.n, u]))
-  const focusUsage = usageByNumber.get(focusNumber) ?? null
-  const totalReal = typeof focusUsage?.peakContextTokens === 'number' ? focusUsage.peakContextTokens : null
-
-  // 固定开销：实测反推 + 扫描分项
+  // 固定开销：实测 + 扫描分项
   const fixedMeasured =
     (scan.supported ? await estimateFixedFromPiSession(session, turns) : null) ?? measureFixed(turns, usage)
   const fixedBase = fixedMeasured ? fixedMeasured.tokens : scan.scannedSum
-  const fixedAvailable = fixedMeasured !== null || scan.supported
-  const systemTokens =
-    fixedMeasured !== null ? Math.max(0, fixedMeasured.tokens - scan.scannedSum) : null
+  const systemTokens = fixedMeasured !== null ? Math.max(0, fixedMeasured.tokens - scan.scannedSum) : null
   /** @type {FixedItem[]} */
   const fixedItems = []
   if (scan.supported) {
     fixedItems.push({
       key: 'system',
-      label: '系统提示词 + 内置工具定义',
+      label: '系统提示词 + 内置工具说明',
       tokens: systemTokens,
       path: 'pi 内置（未逐项扫描）',
       note:
         fixedMeasured === null
-          ? '尚无实测，需插件装好后跑完一轮才能校准'
+          ? '还没有实测（插件装好后跑完一轮再校正）'
           : fixedMeasured.source === 'pi-log'
-            ? '残差：实测合计 − 其余分项（实测：pi 会话首请求输入 − 首条用户消息）'
+            ? '总开销减去其他项后剩下的部分（按首条请求实测校正）'
             : fixedMeasured.clean
-              ? `残差：实测合计 − 其余分项（按第 ${fixedMeasured.turn} 轮反推）`
-              : `残差：按第 ${fixedMeasured.turn} 轮内容反推（该轮含工具循环，近似）`,
+              ? `总开销减去其他项后剩下的部分（按第 ${fixedMeasured.turn} 轮反推）`
+              : `总开销减去其他项后剩下的部分（按第 ${fixedMeasured.turn} 轮近似，该轮含工具循环）`,
     })
-    fixedItems.push(...scan.items)
+    for (const item of scan.items) fixedItems.push(item)
   }
   if (fixedMeasured?.clamped) {
-    notices.push({
+    blocks.push({
       type: 'notice',
       tone: 'warning',
       title: '固定开销反推偏低',
@@ -1544,68 +1829,21 @@ async function billData(request) {
     })
   }
 
-  // 四段构成
-  const rawSegments = {
-    fixed: fixedBase,
-    history: estimateHistoryBefore(turns, focus.number),
-    tools: toolTokensOf(focus),
-    message: estimateTokens(focus.user),
-  }
-  const rawRest = rawSegments.history + rawSegments.tools + rawSegments.message
-  /** @type {{ fixed: number, history: number, tools: number, message: number }} */
-  const segments = { ...rawSegments }
-  if (totalReal !== null && totalReal > 0) {
-    if (rawSegments.fixed >= totalReal) {
-      const sum = rawSegments.fixed + rawRest
-      const k = sum > 0 ? totalReal / sum : 0
-      segments.fixed = rawSegments.fixed * k
-      segments.history = rawSegments.history * k
-      segments.tools = rawSegments.tools * k
-      segments.message = rawSegments.message * k
-    } else if (rawRest > 0) {
-      const k = (totalReal - rawSegments.fixed) / rawRest
-      segments.fixed = rawSegments.fixed
-      segments.history = rawSegments.history * k
-      segments.tools = rawSegments.tools * k
-      segments.message = rawSegments.message * k
-    } else {
-      segments.fixed = totalReal
-      segments.history = 0
-      segments.tools = 0
-      segments.message = 0
-    }
-  }
-  const total = totalReal ?? Math.max(0, segments.fixed + segments.history + segments.tools + segments.message)
-  /** @param {number} value */
-  const shareOfTotal = (value) => (total > 0 ? value / total : 0)
-
-  // 标题与顶部
-  const modeLabel =
-    state.mode === 'all' ? '整个会话' : state.mode === 'turn' ? `第 ${focus.number} 轮` : '最新一次'
+  const comp = windowComposition(focus, focus.number, turns, fixedBase, totalReal)
   blocks.push({
     type: 'heading',
-    level: 2,
-    text: '上下文账单',
-    description: [
-      `${modeLabel} · 第 ${focus.number} 轮`,
-      session.agent || '未知 agent',
-      model || '模型未知',
-      windowTokens !== null ? `窗口 ${fmtInt(windowTokens)} token` : '窗口未知',
-    ].join(' · '),
+    level: 3,
+    text: '最新一轮',
+    description: `第 ${focus.number} 轮${totalReal !== null ? ' · 实测' : ' · 估算'}`,
   })
-  blocks.push(rangeButtonsBlock(state))
-  for (const notice of notices) blocks.push(notice)
-
-  // 顶部四个数字
-  const windowShare = windowTokens !== null && windowTokens > 0 && total > 0 ? total / windowTokens : null
-  /** @type {import('../index').StatsBlock} */
-  const stats = {
+  const windowShare = windowTokens ? comp.total / windowTokens : null
+  blocks.push({
     type: 'stats',
     items: [
       {
-        label: state.mode === 'all' ? '会话峰值上下文' : state.mode === 'turn' && focus.number === requestedTurn ? `第 ${focus.number} 轮上下文` : '本轮上下文',
-        value: fmtInt(total),
-        note: totalReal !== null ? `实测 · 第 ${focus.number} 轮` : '估算（无用量记录）',
+        label: '窗口占用',
+        value: fmtInt(comp.total),
+        note: totalReal !== null ? `第 ${focus.number} 轮 · 实测` : `第 ${focus.number} 轮 · 估算`,
       },
       {
         label: '占模型窗口',
@@ -1615,69 +1853,106 @@ async function billData(request) {
               ? fmtPct(windowShare)
               : `≈${fmtPct(windowShare)}`
             : '—',
-        note: windowTokens !== null ? `窗口 ${fmtInt(windowTokens)} token` : '未找到模型窗口',
-      },
-      {
-        label: '固定开销',
-        value: fixedAvailable ? fmtInt(fixedBase) : '—',
-        note: fixedAvailable
-          ? `每轮都带 · 占 ${fmtPct(shareOfTotal(fixedBase))}${fixedMeasured ? '' : '（估算）'}`
-          : '只适配 pi 会话',
-      },
-      {
-        label: '工具输出占比',
-        value: fmtPct(shareOfTotal(segments.tools)),
-        note: `约 ${fmtInt(segments.tools)} token · 第 ${focus.number} 轮`,
+        note: windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '未找到模型窗口',
       },
     ],
-  }
-  blocks.push(stats)
-
-  // 四段构成
-  blocks.push({
-    type: 'heading',
-    level: 3,
-    text: '此刻上下文里有什么',
-    description:
-      totalReal !== null
-        ? `第 ${focus.number} 轮 · 总量为实测，四项为估算（约 ±10%）`
-        : `第 ${focus.number} 轮 · 无真实总量，全部为估算`,
   })
-  /** @type {[string, number, import('../index').ViewBadge['tone'], string][]} */
-  const compositionMeta = [
-    ['固定开销', segments.fixed, 'neutral', fixedMeasured ? '实测' : '估算'],
-    ['历史对话', segments.history, 'info', '估算'],
-    ['工具输出', segments.tools, 'warning', '估算'],
-    ['本轮消息', segments.message, 'success', '估算'],
-  ]
-  let cumulative = 0
-  let previousDone = 0
-  for (const [label, value, tone, kind] of compositionMeta) {
-    cumulative += shareOfTotal(value)
-    const roundedDone = Math.round(Math.min(1, cumulative) * 100)
-    const done = Math.max(0, roundedDone - previousDone)
-    previousDone = roundedDone
-    blocks.push({
-      type: 'progress',
-      label: `${label}（${kind}）`,
-      note: `${fmtPct(shareOfTotal(value))} · 约 ${fmtInt(value)} token`,
-      done,
-      total: 100,
-      tone,
+  addProgressBars(
+    blocks,
+    [
+      { label: `固定开销（${fixedMeasured ? '实测' : '估算'}）`, tokens: comp.fixed },
+      { label: '历史对话（估算）', tokens: comp.history },
+      { label: '工具输出（估算）', tokens: comp.tools },
+      { label: '本轮消息（估算）', tokens: comp.message },
+      { label: '未知（估算）', tokens: comp.unknown },
+    ],
+    comp.total,
+    ['neutral', 'info', 'warning', 'success', 'neutral'],
+  )
+  blocks.push({
+    type: 'text',
+    muted: true,
+    text: '取这一轮最大一次请求的输入（缓存命中 + 未命中都算）。固定开销实测，其余按字数估算（±10%）；「未知」是暂时找不到出处的部分。',
+  })
+
+  if (fixedMeasured !== null) {
+    const firstPeak = usage.find((u) => typeof u.peakContextTokens === 'number') ?? null
+    if (firstPeak && typeof firstPeak.peakContextTokens === 'number' && firstPeak.peakContextTokens > 0) {
+      blocks.push({
+        type: 'notice',
+        tone: 'info',
+        title: `固定开销占第 ${firstPeak.n} 轮窗口的 ${fmtPct(fixedMeasured.tokens / firstPeak.peakContextTokens)}`,
+        text: `每轮约 ${fmtInt(fixedMeasured.tokens)} token`,
+      })
+    }
+  }
+
+  // 窗口附加折叠：走势 / 历史轮次 / 工具输出排行 / 固定开销明细
+  const recorded = usage.filter((u) => typeof u.peakContextTokens === 'number' && turnsByNumber.has(u.n))
+  /** @type {PageBlock[]} */
+  const trendBlocks = []
+  if (recorded.length === 0) {
+    trendBlocks.push({ type: 'text', muted: true, text: '暂无用量记录（插件装好后聊完一轮才有）。' })
+  } else {
+    const comps = recorded.map((u) =>
+      windowComposition(
+        /** @type {import('../index').SessionTurn} */ (turnsByNumber.get(u.n)),
+        u.n,
+        turns,
+        fixedBase,
+        typeof u.peakContextTokens === 'number' ? u.peakContextTokens : null,
+      ),
+    )
+    /** @type {import('../index').ChartBlock} */
+    const chart = {
+      type: 'chart',
+      chart: 'stacked-bar',
+      title: '每轮窗口占用',
+      description: '每根柱是一轮的窗口占用，从下往上堆 5 类内容；每轮单独看，不能相加',
+      labels: recorded.map((u) => `第${u.n}轮`),
+      series: [
+        { name: '固定开销', values: comps.map((c) => c.fixed) },
+        { name: '历史对话', values: comps.map((c) => c.history) },
+        { name: '工具输出', values: comps.map((c) => c.tools) },
+        { name: '本轮消息', values: comps.map((c) => c.message) },
+        { name: '未知', values: comps.map((c) => c.unknown) },
+      ],
+    }
+    trendBlocks.push(chart, {
+      type: 'text',
+      muted: true,
+      text: `每根柱是一轮的窗口占用，从下往上堆 5 类内容；每轮单独看，不能相加。固定开销每轮约 ${fmtInt(fixedBase)} token。`,
     })
   }
-
-  // 工具输出排行（窄面板只留 Top 5，合并其余类别）
-  const toolStats = groupTools(turns)
   blocks.push({
-    type: 'heading',
-    level: 3,
-    text: '工具输出排行',
-    description: `整个会话 · 不随范围变；最多 ${TOP_TOOL_ROWS} 类；工具输出按 ${TOOL_CHARS_PER_TOKEN} 字符 ≈ 1 token 折算`,
+    type: 'disclosure',
+    id: 'window-trend',
+    title: '每轮窗口占用走势',
+    note: `${recorded.length} 轮 · 5 类堆叠`,
+    open: false,
+    blocks: trendBlocks,
   })
+
+  const usageDesc = [...usage].sort((a, b) => b.n - a.n)
+  blocks.push({
+    type: 'disclosure',
+    id: 'window-turns',
+    title: '历史轮次窗口占用',
+    note: `${usage.length} 轮 · 默认最近 ${RECENT_TURNS_SHOWN} 轮`,
+    open: false,
+    blocks:
+      usageDesc.length === 0
+        ? [{ type: 'text', muted: true, text: '暂无用量记录。' }]
+        : makeWindowTurnFolds(usageDesc, windowTokens),
+  })
+
+  const toolStats = groupTools(turns)
+  /** @type {PageBlock[]} */
+  const toolBlocks = []
   if (toolStats.groups.length === 0) {
-    blocks.push({ type: 'text', text: '这个会话还没有工具调用输出。', muted: true })
+    toolBlocks.push({ type: 'text', muted: true, text: '这个会话还没有工具调用输出。' })
   } else {
+    toolBlocks.push({ type: 'text', muted: true, text: '按输出字数粗算，前 5 类（其余合并）。' })
     const shown = toolStats.groups.slice(0, TOP_TOOL_ROWS)
     const rest = toolStats.groups.slice(TOP_TOOL_ROWS)
     /** @type {import('../index').TableBlock} */
@@ -1690,18 +1965,22 @@ async function billData(request) {
         { key: 'tokens', label: '约 token', align: 'end' },
         { key: 'share', label: '占比', align: 'end' },
       ],
-      rows: shown.map((group, index) => ({
-        id: `tool-${index}`,
-        cells: {
-          tool:
-            group.topTitle && group.topTitle.trim() !== group.label
-              ? { value: group.label, note: truncate(group.topTitle, 56) }
-              : group.label,
-          calls: fmtInt(group.calls),
-          tokens: fmtInt(group.tokens),
-          share: fmtPct(group.share),
-        },
-      })),
+      rows: shown.map((group, index) => {
+        const maxTokens = estimateToolTokens(group.topChars)
+        const maxNote =
+          group.topTitle && group.topTitle.trim() !== group.label
+            ? `最大一次 ${fmtInt(maxTokens)} token · ${truncate(group.topTitle, 40)}`
+            : `最大一次 ${fmtInt(maxTokens)} token`
+        return {
+          id: `tool-${index}`,
+          cells: {
+            tool: { value: group.label, note: maxNote },
+            calls: fmtInt(group.calls),
+            tokens: fmtInt(group.tokens),
+            share: fmtPct(group.share),
+          },
+        }
+      }),
     }
     if (rest.length > 0) {
       const restChars = rest.reduce((sum, g) => sum + g.chars, 0)
@@ -1716,90 +1995,17 @@ async function billData(request) {
         },
       })
     }
-    blocks.push(toolTable)
+    toolBlocks.push(toolTable)
   }
-
-  // 上下文随请求增长曲线（只画每轮实测峰值，不画模型窗口线以免压扁曲线）
   blocks.push({
-    type: 'heading',
-    level: 3,
-    text: '上下文随请求增长',
-    description: '整个会话 · 不随范围变；每轮取该轮请求里最大的输入 token',
+    type: 'disclosure',
+    id: 'tools-fold',
+    title: '工具输出排行',
+    note: `整个会话 · ${fmtInt(toolStats.totalTokens)} token · ${toolStats.groups.reduce((sum, g) => sum + g.calls, 0)} 次调用`,
+    open: false,
+    blocks: toolBlocks,
   })
-  const drops = detectDrops(usage)
-  const dropTurns = new Set(drops.map((d) => d.n))
-  const curvePoints = usage.filter((u) => typeof u.peakContextTokens === 'number')
-  if (curvePoints.length === 0) {
-    blocks.push({
-      type: 'text',
-      text: '暂无真实用量记录，画不出曲线（插件装好后聊完一轮才有）。',
-      muted: true,
-    })
-  } else {
-    /** @type {{ name: string, values: (number | null)[] }[]} */
-    const series = [
-      { name: '每轮上下文峰值', values: curvePoints.map((u) => u.peakContextTokens ?? null) },
-    ]
-    if (drops.length > 0) {
-      series.push({
-        name: '疑似压缩',
-        values: curvePoints.map((u) => (dropTurns.has(u.n) ? u.peakContextTokens ?? null : null)),
-      })
-    }
-    /** @type {import('../index').ChartBlock} */
-    const chart = {
-      type: 'chart',
-      chart: 'line',
-      title: '每轮上下文峰值（实测）',
-      description: [
-        `${curvePoints.length} 个有记录的轮次`,
-        drops.length > 0 ? `检测到 ${drops.length} 次回落（疑似压缩）` : '未见明显回落',
-      ].join(' · '),
-      size: 'medium',
-      labels: curvePoints.map((u) => `第${u.n}轮`),
-      series,
-    }
-    blocks.push(chart)
-  }
 
-  // 只留少量不重复的提示（最大工具来源在排行里、回落已在曲线里）
-  /** @type {PageBlock[]} */
-  const findingNotices = []
-  if (fixedMeasured !== null) {
-    const firstPeak = usage.find((u) => typeof u.peakContextTokens === 'number') ?? null
-    if (firstPeak && typeof firstPeak.peakContextTokens === 'number' && firstPeak.peakContextTokens > 0) {
-      findingNotices.push({
-        type: 'notice',
-        tone: 'info',
-        title: `固定开销占第 ${firstPeak.n} 轮上下文的 ${fmtPct(fixedMeasured.tokens / firstPeak.peakContextTokens)}`,
-        text: `每轮都带约 ${fmtInt(fixedMeasured.tokens)} token（总量实测，分项为估算）`,
-      })
-    }
-  }
-  if (drops.length > 0) {
-    findingNotices.push({
-      type: 'notice',
-      tone: 'warning',
-      title: `检测到 ${drops.length} 次上下文回落（疑似压缩）`,
-      text: `发生在第 ${drops.map((d) => d.n).join('、')} 轮；相邻两轮峰值下降超过 15% 且超过 5,000 token`,
-    })
-  }
-  if (toolStats.groups.length > 0 && toolStats.totalTokens > 0) {
-    const top = toolStats.groups[0]
-    if (top.label.startsWith('bash') && top.share >= 0.5) {
-      findingNotices.push({
-        type: 'notice',
-        tone: 'info',
-        title: `bash 是最大的单一工具来源（占工具输出 ${fmtPct(top.share)}）`,
-        text: `累计约 ${fmtInt(top.tokens)} token；可以把大命令输出改成先过滤或只读需要的片段`,
-      })
-    }
-  }
-  for (const notice of findingNotices.slice(0, 3)) blocks.push(notice)
-
-  // ===== 以下全部是可展开的明细，统一放在最下面 =====
-
-  // 1) 固定开销明细
   if (scan.supported) {
     /** @type {import('../index').TableBlock} */
     const fixedTable = {
@@ -1807,7 +2013,7 @@ async function billData(request) {
       id: 'fixed-items',
       columns: [
         { key: 'source', label: '来源' },
-        { key: 'tokens', label: '估算 token', align: 'end' },
+        { key: 'tokens', label: '约 token', align: 'end' },
         { key: 'share', label: '占比', align: 'end' },
       ],
       rows: fixedItems.map((item) => {
@@ -1827,23 +2033,16 @@ async function billData(request) {
     fixedTable.rows.push({
       id: 'fixed-total',
       cells: {
-        source: fixedMeasured !== null ? '合计（实测校准）' : '合计（扫描估算）',
+        source: fixedMeasured !== null ? '合计（按真实总量校正）' : '合计（扫描估算）',
         tokens: fmtInt(fixedBase),
-        share: '100%',
+        share: fixedBase > 0 ? '100%' : '—',
       },
     })
-    const fixedTotalNote =
-      fixedMeasured !== null
-        ? fixedMeasured.source === 'pi-log'
-          ? '实测校准 · pi 会话首请求输入 − 首条用户消息，逐项为估算'
-          : `实测校准 · 取第 ${fixedMeasured.turn} 轮反推，逐项为估算`
-        : '扫描估算，尚无实测校准（插件装好后跑完一轮会更新）'
-    /** @type {import('../index').DisclosureBlock} */
-    const fixedDisclosure = {
+    blocks.push({
       type: 'disclosure',
       id: 'fixed',
       title: '固定开销明细',
-      note: `每轮一样 · 不随范围变 · 合计约 ${fmtInt(fixedBase)} token`,
+      note: `每轮一样 · ${fmtInt(fixedBase)} token`,
       open: false,
       blocks: [
         fixedTable,
@@ -1851,143 +2050,17 @@ async function billData(request) {
           type: 'text',
           muted: true,
           text:
-            `${fixedTotalNote}。` +
-            '逐项来自配置扫描：技能简介按模型可见技能的名称、描述与路径估算；记忆注入按 pi-hermes-memory 配置判断；AGENTS.md 按 pi 的上下文文件位置扫描；路径写在来源下方。' +
-            '第一项「系统提示词 + 内置工具定义」是残差（实测合计减去其余分项），还包含未扫描到的工具 schema、MCP 工具定义与其他注入。' +
-            `换算口径：中文（CJK 字）1 字 ≈ ${ZH_TOKENS_PER_CHAR} token；英文 / 数字 / 符号 ${EN_CHARS_PER_TOKEN} 字符 ≈ 1 token；` +
-            `工具输出只有字符数，统一按 ${TOOL_CHARS_PER_TOKEN} 字符 ≈ 1 token。`,
+            '合计实测：用 pi 会话第一条请求的输入减去第一条用户消息的估算。其余项按配置扫描粗估；第一项是总开销减去其他项后的余额，含读不到的工具说明等。固定开销属于窗口内容，无法拆分缓存。',
         },
       ],
-    }
-    blocks.push(fixedDisclosure)
-  }
-
-  // 2) 最大的单次输出
-  const biggest = topOutputs(turns, TOP_OUTPUT_ROWS)
-  if (biggest.length > 0) {
-    /** @type {import('../index').TableBlock} */
-    const biggestTable = {
-      type: 'table',
-      id: 'biggest-table',
-      columns: [
-        { key: 'tool', label: '工具 / 轮次' },
-        { key: 'what', label: '命令 / 文件 / 内容' },
-        { key: 'tokens', label: '约 token', align: 'end' },
-      ],
-      rows: biggest.map((item, index) => ({
-        id: `big-${index}`,
-        cells: {
-          tool: { value: item.label, note: `第 ${item.turn} 轮` },
-          what: item.title ? truncate(item.title, 64) : '—',
-          tokens: fmtInt(item.tokens),
-        },
-      })),
-    }
-    blocks.push({
-      type: 'disclosure',
-      id: 'biggest',
-      title: `最大的单次输出 Top ${TOP_OUTPUT_ROWS}`,
-      note: '整个会话 · 不随范围变',
-      open: false,
-      blocks: [biggestTable],
     })
   }
 
-  // 3) 按轮次表（默认只列最近 5 轮；更早的放进下一层折叠）
-  const turnsDesc = [...turns].sort((a, b) => b.number - a.number).slice(0, MAX_TABLE_TURNS)
-  const usagePeaks = usage
-    .filter((u) => typeof u.peakContextTokens === 'number')
-    .sort((a, b) => a.n - b.n)
-  /** @param {number} n */
-  function previousPeakOf(n) {
-    let prev = null
-    for (const u of usagePeaks) {
-      if (u.n >= n) break
-      prev = u.peakContextTokens
-    }
-    return prev
+  footer()
+  return {
+    blocks,
+    scope: [model ?? '模型未知', windowTokens !== null ? `模型窗口 ${fmtInt(windowTokens)} token` : '模型窗口未知'],
   }
-  /** @param {import('../index').SessionTurn[]} list @param {string} id */
-  function makeTurnTable(list, id) {
-    /** @type {import('../index').TableBlock} */
-    const table = {
-      type: 'table',
-      id,
-      columns: [
-        { key: 'turn', label: '轮次' },
-        { key: 'requests', label: '请求', align: 'end' },
-        { key: 'peak', label: '峰值', align: 'end' },
-        { key: 'tools', label: '新增工具 / 来源' },
-      ],
-      rows: list.map((turn) => {
-        const u = usageByNumber.get(turn.number) ?? null
-        const peak = typeof u?.peakContextTokens === 'number' ? u.peakContextTokens : null
-        const prevPeak = previousPeakOf(turn.number)
-        const toolTokens = toolTokensOf(turn)
-        const source = biggestSourceOfTurn(turn)
-        const isFocus = turn.number === focusNumber
-        return {
-          id: `turn-${turn.number}`,
-          actions: [{ id: 'pick-turn', label: '看这一轮' }],
-          cells: {
-            turn: isFocus
-              ? { value: `第 ${turn.number} 轮`, tone: 'info', note: prevPeak !== null ? `起点约 ${fmtInt(prevPeak)}` : '起点 —' }
-              : { value: `第 ${turn.number} 轮`, note: prevPeak !== null ? `起点约 ${fmtInt(prevPeak)}` : '起点 —' },
-            requests: u && u.requestCount !== null ? fmtInt(u.requestCount) : '—',
-            peak: peak !== null ? fmtInt(peak) : '—',
-            tools: toolTokens > 0
-              ? { value: `${fmtInt(toolTokens)} token`, note: source ?? undefined }
-              : '—',
-          },
-        }
-      }),
-    }
-    return table
-  }
-  const recentTurns = turnsDesc.slice(0, RECENT_TURNS_SHOWN)
-  const olderTurns = turnsDesc.slice(RECENT_TURNS_SHOWN)
-  /** @type {PageBlock[]} */
-  const turnBlocks = [makeTurnTable(recentTurns, 'turns')]
-  if (olderTurns.length > 0) {
-    turnBlocks.push({
-      type: 'disclosure',
-      id: 'turns-all',
-      title: `展开全部 ${turnsDesc.length} 轮`,
-      note: `其余 ${olderTurns.length} 轮`,
-      open: false,
-      blocks: [makeTurnTable(olderTurns, 'turns-older')],
-    })
-  }
-  if (turns.length > MAX_TABLE_TURNS) {
-    turnBlocks.push({
-      type: 'text',
-      muted: true,
-      text: `表里只列最近 ${MAX_TABLE_TURNS} 轮（共 ${turns.length} 轮）；工具排行与曲线仍按已读的 ${turns.length} 轮统计。`,
-    })
-  }
-  blocks.push({
-    type: 'disclosure',
-    id: 'turns-fold',
-    title: '按轮次表',
-    note: `整个会话 · 不随范围变 · 共 ${turns.length} 轮`,
-    open: false,
-    blocks: turnBlocks,
-  })
-
-  // 脚注：换算口径（短版，完整口径在固定开销明细里）
-  blocks.push({
-    type: 'text',
-    muted: true,
-    text:
-      '分项为估算（约 ±10%），总量来自 Kettu 每轮实测。' +
-      `换算口径：中文 1 字 ≈ ${ZH_TOKENS_PER_CHAR} token；英文 / 数字 / 符号 ${EN_CHARS_PER_TOKEN} 字符 ≈ 1 token（工具输出按 ${TOOL_CHARS_PER_TOKEN} 字符）。`,
-  })
-
-  const scope = [
-    model ?? '模型未知',
-    windowTokens !== null ? `窗口 ${fmtInt(windowTokens)} token` : '窗口未知',
-  ]
-  return { blocks, scope }
 }
 
 // ---------- 事件接线 ----------
@@ -2007,25 +2080,17 @@ kettu.on('view.data', async (request) => {
   return billData(request)
 })
 
-kettu.on('view.action', async ({ view, action, row, context }) => {
+kettu.on('view.action', async ({ view, action, context }) => {
   if (view !== 'bill') return undefined
   const session = context?.session
   if (!session) return undefined
   if (action === 'retry') return undefined
-  const key = `${UI_PREFIX}${session.id}`
-  const state = parseUiState(await kettu.call('storage.get', key))
   /** @type {UiState} */
-  let next = state
-  if (action === 'range-latest') next = { mode: 'latest', turn: state.turn }
-  else if (action === 'range-turn') next = { mode: 'turn', turn: state.turn }
-  else if (action === 'range-all') next = { mode: 'all', turn: state.turn }
-  else if (action === 'pick-turn') {
-    const match = /^turn-(\d+)$/.exec(row ?? '')
-    if (match) next = { mode: 'turn', turn: Number(match[1]) }
-  } else {
-    return { error: `没有这个动作 ${action}` }
-  }
-  await kettu.call('storage.set', key, next)
+  let next
+  if (action === 'ledger-fee') next = { ledger: 'fee' }
+  else if (action === 'ledger-window') next = { ledger: 'window' }
+  else return { error: `没有这个动作 ${action}` }
+  await kettu.call('storage.set', `${UI_PREFIX}${session.id}`, next)
   return undefined
 })
 
