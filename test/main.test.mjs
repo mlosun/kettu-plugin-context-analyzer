@@ -255,6 +255,20 @@ const blockOf = (view, type) => (view.blocks ?? []).find((b) => b.type === type)
 const blocksOf = (view, type) => (view.blocks ?? []).filter((b) => b.type === type)
 const statsOf = (view) => blockOf(view, 'stats')?.items ?? []
 const foldOf = (view, id) => (view.blocks ?? []).find((b) => b.type === 'disclosure' && b.id === id)
+function collectBlockIds(blocks) {
+  const ids = []
+  for (const block of blocks ?? []) {
+    if (block.id) ids.push(block.id)
+    if (Array.isArray(block.blocks)) ids.push(...collectBlockIds(block.blocks))
+    if (Array.isArray(block.tabs)) for (const tab of block.tabs) ids.push(...collectBlockIds(tab.blocks))
+    if (Array.isArray(block.columns)) for (const column of block.columns) ids.push(...collectBlockIds(column.blocks))
+  }
+  return ids
+}
+const assertUniqueBlockIds = (view) => {
+  const ids = collectBlockIds(view.blocks)
+  assert.equal(new Set(ids).size, ids.length, `重复的块 id：${ids.join(', ')}`)
+}
 
 // ---------- 纯函数 ----------
 
@@ -550,6 +564,7 @@ test('view.data：费用口径默认显示最新一轮与会话汇总 + 两个�
   assert.deepEqual(folds.map((f) => f.id), ['fee-trend', 'fee-turns'])
   assert.deepEqual(folds.map((f) => f.icon), ['chart', 'list'])
   assert.ok(folds.every((f) => f.open === false))
+  assertUniqueBlockIds(out)
   // 走势折叠：紧凑小图 + 说明
   assert.equal(foldOf(out, 'fee-trend').title, '每轮 Token 用量走势')
   assert.equal(foldOf(out, 'fee-trend').note, '2 轮 · 堆叠显示')
@@ -619,6 +634,7 @@ test('view.data：费用历史超过 5 轮时放进二层折叠', async () => {
   assert.equal(more.title, '展开全部 7 轮')
   assert.equal(more.note, '其余 2 轮')
   assert.equal(more.blocks[0].rows.length, 2)
+  assertUniqueBlockIds(out)
 })
 
 test('view.data：窗口口径显示最新一轮 5 类构成 + 四个折叠', async () => {
@@ -678,6 +694,7 @@ test('view.data：窗口口径显示最新一轮 5 类构成 + 四个折叠', as
   assert.deepEqual(folds.map((f) => f.id), ['window-trend', 'window-turns', 'tools-fold', 'fixed'])
   assert.deepEqual(folds.map((f) => f.icon), ['chart', 'list', 'tool', 'settings'])
   assert.ok(folds.every((f) => f.open === false))
+  assertUniqueBlockIds(out)
   // 走势折叠：小图 + 说明
   const trend = foldOf(out, 'window-trend')
   assert.equal(trend.title, '每轮窗口占用走势')

@@ -1477,12 +1477,12 @@ function windowComposition(turn, n, turns, fixedBase, totalReal) {
   return { fixed, history: h, tools: tl, message: msg, unknown, total }
 }
 
-/** @param {UsageTurn[]} list */
-function makeFeeTable(list) {
+/** @param {UsageTurn[]} list @param {string} id */
+function makeFeeTable(list, id) {
   /** @type {import('../index').TableBlock} */
   const table = {
     type: 'table',
-    id: 'fee-turns',
+    id,
     columns: [
       { key: 'turn', label: '轮次' },
       { key: 'hit', label: '缓存命中', align: 'end' },
@@ -1508,12 +1508,12 @@ function makeFeeTable(list) {
   return table
 }
 
-/** @param {UsageTurn[]} list @param {number | null} windowTokens */
-function makeWindowTurnsTable(list, windowTokens) {
+/** @param {UsageTurn[]} list @param {number | null} windowTokens @param {string} id */
+function makeWindowTurnsTable(list, windowTokens, id) {
   /** @type {import('../index').TableBlock} */
   const table = {
     type: 'table',
-    id: 'window-turns',
+    id,
     columns: [
       { key: 'turn', label: '轮次' },
       { key: 'peak', label: '窗口占用', align: 'end' },
@@ -1539,7 +1539,7 @@ function makeWindowTurnsTable(list, windowTokens) {
  */
 function makeFeeTurnFolds(usageDesc) {
   /** @type {PageBlock[]} */
-  const blocks = [makeFeeTable(usageDesc.slice(0, RECENT_TURNS_SHOWN))]
+  const blocks = [makeFeeTable(usageDesc.slice(0, RECENT_TURNS_SHOWN), 'fee-turns-recent')]
   const older = usageDesc.slice(RECENT_TURNS_SHOWN)
   if (older.length > 0) {
     blocks.push({
@@ -1548,7 +1548,7 @@ function makeFeeTurnFolds(usageDesc) {
       title: `展开全部 ${usageDesc.length} 轮`,
       note: `其余 ${older.length} 轮`,
       open: false,
-      blocks: [makeFeeTable(older)],
+      blocks: [makeFeeTable(older, 'fee-turns-older')],
     })
   }
   return blocks
@@ -1560,7 +1560,7 @@ function makeFeeTurnFolds(usageDesc) {
  */
 function makeWindowTurnFolds(usageDesc, windowTokens) {
   /** @type {PageBlock[]} */
-  const blocks = [makeWindowTurnsTable(usageDesc.slice(0, RECENT_TURNS_SHOWN), windowTokens)]
+  const blocks = [makeWindowTurnsTable(usageDesc.slice(0, RECENT_TURNS_SHOWN), windowTokens, 'window-turns-recent')]
   const older = usageDesc.slice(RECENT_TURNS_SHOWN)
   if (older.length > 0) {
     blocks.push({
@@ -1569,7 +1569,7 @@ function makeWindowTurnFolds(usageDesc, windowTokens) {
       title: `展开全部 ${usageDesc.length} 轮`,
       note: `其余 ${older.length} 轮`,
       open: false,
-      blocks: [makeWindowTurnsTable(older, windowTokens)],
+      blocks: [makeWindowTurnsTable(older, windowTokens, 'window-turns-older')],
     })
   }
   return blocks
